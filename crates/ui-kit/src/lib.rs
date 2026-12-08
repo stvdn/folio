@@ -2,8 +2,8 @@
 //! reusable widgets. Module UIs depend on this crate, never on each other.
 
 use egui::{
-    Color32, CornerRadius, FontId, Frame, Margin, Response, RichText, Sense, Shadow, Stroke, Ui,
-    Vec2,
+    Color32, CornerRadius, FontId, Frame, Margin, Pos2, Response, RichText, Role, Sense, Shadow,
+    Stroke, Ui, Vec2, WidgetInfo,
 };
 
 // ---------------------------------------------------------------------------
@@ -297,6 +297,25 @@ pub fn segmented<T: Copy + PartialEq>(
             });
         });
     changed
+}
+
+/// iOS-style on/off switch. Flips `on` when clicked; `label` names it for screen readers.
+pub fn switch(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(40.0, 24.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, ui.is_enabled(), *on, label));
+
+    let t = ui.ctx().animate_bool_responsive(response.id, *on);
+    let knob_radius = rect.height() / 2.0 - 2.0;
+    let track = if *on { theme.accent } else { theme.fill };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius::PILL), track);
+    let x = egui::lerp(rect.left() + knob_radius + 2.0..=rect.right() - knob_radius - 2.0, t);
+    painter.circle_filled(Pos2::new(x, rect.center().y), knob_radius, Color32::WHITE);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 4px rounded progress bar (Continue reading cards).
