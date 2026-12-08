@@ -19,7 +19,10 @@ pub fn build(data_dir: PathBuf) -> LibraryService {
     LibraryService::new(
         Box::new(infrastructure::FsDocumentSource),
         Box::new(infrastructure::JsonRecentStore::new(data_dir.join("recent.json"))),
+        Box::new(infrastructure::JsonShelfStore::new(data_dir.join("shelf.json"))),
+        Box::new(infrastructure::FsFolderScanner),
         Box::new(infrastructure::SystemClock),
+        infrastructure::default_folders(),
     )
 }
 
