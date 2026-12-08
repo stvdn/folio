@@ -1,11 +1,12 @@
-//! UI: the Reader screen (spec §5 "Reader"): toolbar, pages sidebar,
-//! continuous-scroll document and the floating progress pill.
+//! UI: the Reader screen (spec §5 "Reader"): toolbar, pages sidebar, the document
+//! (Scroll / Single / Two-page, or reflowed text in Reading mode) and the progress pill.
 
 use crate::application::{Bitmap, ReadingSession};
-use crate::domain::{PAGE_MARGIN, Zoom};
+use crate::domain::{DocumentLayout, PAGE_MARGIN, PageLayout, TextSize, Zoom};
+use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{
-    Align, Align2, Color32, ColorImage, CornerRadius, Key, Layout, Pos2, Rect, RichText,
-    ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+    Align, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Layout, PopupCloseBehavior,
+    Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use folio_shared::{DocumentId, PageIndex};
 use folio_ui_kit::{self as kit, Theme, ThemeKind, font, radius, size};
@@ -21,7 +22,6 @@ pub enum ReaderEvent {
     ThemeChanged(ThemeKind),
 }
 
-const PAGE_GAP: f32 = 16.0;
 /// Thumbnail width with two columns; one column uses the wider size.
 const THUMB_WIDTH_TWO: f32 = 96.0;
 const THUMB_WIDTH_ONE: f32 = 160.0;
@@ -29,6 +29,12 @@ const THUMB_WIDTH_ONE: f32 = 160.0;
 const RENDERS_PER_FRAME: usize = 2;
 /// Points scrolled per Up/Down arrow press.
 const ARROW_SCROLL_STEP: f32 = 60.0;
+/// Reading mode column width, in multiples of the text size (about 70 characters per line).
+const REFLOW_COLUMN_EMS: f32 = 34.0;
+/// Inner padding of the Reading mode page, in UI points.
+const REFLOW_PADDING: i8 = 36;
+/// Gathered Ctrl+scroll zoom that changes the Reading mode text size by one step.
+const TEXT_ZOOM_NOTCH: f32 = 1.25;
 
 pub struct ReaderView {
     session: ReadingSession,
@@ -41,6 +47,8 @@ pub struct ReaderView {
     pending_scroll: Option<PageIndex>,
     /// Vertical scroll requested by Up/Down arrows, applied in `document`.
     arrow_scroll: f32,
+    /// Ctrl+scroll zoom gathered across frames; Reading mode steps the text size once per notch.
+    text_zoom: f32,
     last_reported: Option<PageIndex>,
     error: Option<String>,
 }
@@ -57,6 +65,7 @@ impl ReaderView {
             thumb_columns: 1,
             pending_scroll: Some(start),
             arrow_scroll: 0.0,
+            text_zoom: 1.0,
             last_reported: None,
             error: None,
         }
@@ -141,9 +150,12 @@ impl ReaderView {
                     ui.add_enabled(false, egui::Button::new(RichText::new(label).font(font::toolbar())).frame(false))
                         .on_disabled_hover_text("Not implemented yet");
                 }
-                ui.menu_button(RichText::new("Aa").font(font::body()).strong(), |ui| {
-                    self.view_options(ui, theme, events);
-                });
+                // Stays open while toggling options; closes on a click outside.
+                MenuButton::new(RichText::new("Aa").font(font::body()).strong())
+                    .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside))
+                    .ui(ui, |ui| self.view_options(ui, theme, events))
+                    .0
+                    .on_hover_text("View options");
                 for label in ["Find", "Markup"] {
                     ui.add_enabled(false, egui::Button::new(RichText::new(label).font(font::toolbar())).frame(false))
                         .on_disabled_hover_text("Not implemented yet");
@@ -151,7 +163,10 @@ impl ReaderView {
 
                 let free = ui.available_width();
                 ui.add_space((free / 2.0 - 110.0).max(0.0));
-                self.zoom_control(ui, theme);
+                let reading = self.session.reading_mode();
+                ui.add_enabled_ui(!reading, |ui| self.zoom_control(ui, theme))
+                    .response
+                    .on_disabled_hover_text("Reading mode uses text size instead of zoom");
             });
         });
     }
@@ -209,8 +224,49 @@ impl ReaderView {
                 }
             }
         });
-        ui.add_space(8.0);
-        ui.label(kit::meta(theme, "Page layout and Reading mode are not implemented yet."));
+        ui.add_space(12.0);
+
+        let reading = self.session.reading_mode();
+        ui.label(kit::meta(theme, "Page layout"));
+        ui.add_enabled_ui(!reading, |ui| {
+            let mut layout = self.session.layout();
+            let options = PageLayout::ALL.map(|l| (l, l.label()));
+            if kit::segmented(ui, theme, &mut layout, &options) {
+                self.set_layout(layout);
+            }
+        })
+        .response
+        .on_disabled_hover_text("Reading mode shows one page at a time");
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(kit::text(theme, "Reading mode", font::body()));
+                ui.label(kit::meta(theme, "Reflow text so you can resize it"));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut on = reading;
+                if kit::switch(ui, theme, &mut on, "Reading mode").changed() {
+                    self.set_reading_mode(on);
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let size = self.session.text_size();
+        ui.horizontal(|ui| {
+            ui.label(kit::meta(theme, "Text size"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let larger = egui::Button::new(kit::text(theme, "A", FontId::proportional(20.0))).frame(false);
+                if ui.add_enabled(reading && size.can_grow(), larger).on_hover_text("Larger text (Ctrl +)").clicked() {
+                    self.session.set_text_size(size.larger());
+                }
+                let smaller = egui::Button::new(kit::text(theme, "A", FontId::proportional(13.0))).frame(false);
+                if ui.add_enabled(reading && size.can_shrink(), smaller).on_hover_text("Smaller text (Ctrl −)").clicked() {
+                    self.session.set_text_size(size.smaller());
+                }
+            });
+        });
     }
 
     // ---- Sidebar (Pages) -----------------------------------------------------
@@ -301,34 +357,45 @@ impl ReaderView {
         }
     }
 
-    // ---- Document (continuous scroll) ------------------------------------------
+    // ---- Document ------------------------------------------------------------------
 
     fn document(&mut self, ui: &mut Ui, theme: &Theme) {
+        if self.session.reading_mode() {
+            self.reflowed_page(ui, theme);
+        } else {
+            self.pages_view(ui, theme);
+        }
+        if let Some(error) = &self.error {
+            ui.painter().text(
+                ui.max_rect().center_top() + Vec2::new(0.0, 20.0),
+                Align2::CENTER_TOP,
+                error,
+                font::body(),
+                Color32::from_rgb(0xC0, 0x39, 0x2B),
+            );
+        }
+    }
+
+    /// Rendered pages, arranged by the page layout.
+    fn pages_view(&mut self, ui: &mut Ui, theme: &Theme) {
         let viewport_size = ui.available_size();
         let scale = self.session.scale((viewport_size.x, viewport_size.y));
         let ppp = ui.ctx().pixels_per_point();
+        let page_layout = self.session.layout();
+        let current = self.session.position().current();
 
-        // Layout every page once per frame: cheap, it is just arithmetic.
-        let mut y = PAGE_MARGIN;
-        let mut max_w: f32 = 0.0;
-        let layout: Vec<(f32, Vec2)> = self
-            .session
-            .page_sizes()
-            .iter()
-            .map(|&(w, h)| {
-                let size = Vec2::new(w * scale, h * scale);
-                let top = y;
-                y += size.y + PAGE_GAP;
-                max_w = max_w.max(size.x);
-                (top, size)
-            })
-            .collect();
-        let total = Vec2::new(max_w + 2.0 * PAGE_MARGIN, y + PAGE_MARGIN);
+        // Layout the visible pages once per frame: cheap, it is just arithmetic.
+        let layout = DocumentLayout::compute(page_layout, self.session.page_sizes(), current, scale);
 
         let mut area = ScrollArea::both().auto_shrink(false);
         if let Some(page) = self.pending_scroll.take() {
-            if let Some((top, _)) = layout.get(page.0) {
-                area = area.vertical_scroll_offset((top - PAGE_MARGIN).max(0.0));
+            // Scroll: bring the page to the top. Paged layouts: show the new page from its top.
+            let offset = match page_layout {
+                PageLayout::Scroll => layout.pages.get(page.0).map(|p| p.y - PAGE_MARGIN),
+                _ => Some(0.0),
+            };
+            if let Some(offset) = offset {
+                area = area.vertical_scroll_offset(offset.max(0.0));
             }
         }
 
@@ -337,37 +404,41 @@ impl ReaderView {
         let mut visible = (usize::MAX, 0usize);
 
         area.show_viewport(ui, |ui, viewport| {
-            let content_w = total.x.max(viewport.width());
-            ui.set_min_size(Vec2::new(content_w, total.y));
-            let origin = ui.min_rect().min;
+            let content_w = layout.width.max(viewport.width());
+            ui.set_min_size(Vec2::new(content_w, layout.height));
+            let origin = ui.min_rect().min + Vec2::new((content_w - layout.width) / 2.0, 0.0);
             if self.arrow_scroll != 0.0 {
                 ui.scroll_with_delta(Vec2::new(0.0, std::mem::take(&mut self.arrow_scroll)));
             }
 
-            // Current page = the page under the viewport's upper third.
-            let probe = viewport.top() + viewport.height() / 3.0;
-            if let Some(index) = layout.iter().rposition(|(top, _)| *top <= probe) {
-                self.session.position_mut().go_to(PageIndex(index));
+            // Scroll: current page = the page under the viewport's upper third.
+            if page_layout == PageLayout::Scroll {
+                let probe = viewport.top() + viewport.height() / 3.0;
+                if let Some(placed) = layout.pages.iter().rev().find(|p| p.y <= probe) {
+                    self.session.position_mut().go_to(placed.page);
+                }
             }
 
-            for (index, (top, size)) in layout.iter().enumerate() {
-                if top + size.y < viewport.top() - 200.0 || *top > viewport.bottom() + 200.0 {
+            for placed in &layout.pages {
+                if placed.y + placed.height < viewport.top() - 200.0 || placed.y > viewport.bottom() + 200.0 {
                     continue;
                 }
-                visible = (visible.0.min(index), visible.1.max(index));
-                let page = PageIndex(index);
-                let x = (content_w - size.x) / 2.0;
-                let rect = Rect::from_min_size(origin + Vec2::new(x, *top), *size);
+                let page = placed.page;
+                visible = (visible.0.min(page.0), visible.1.max(page.0));
+                let rect = Rect::from_min_size(
+                    origin + Vec2::new(placed.x, placed.y),
+                    Vec2::new(placed.width, placed.height),
+                );
 
                 // Render (or re-render after zoom) within the per-frame budget.
-                let width_px = quantize((size.x * ppp).round() as u32);
+                let width_px = quantize((placed.width * ppp).round() as u32);
                 let fresh = self.pages.get(&page).is_some_and(|(w, _)| *w == width_px);
                 if !fresh {
                     if budget > 0 {
                         budget -= 1;
                         match self.session.render(page, width_px) {
                             Ok(bitmap) => {
-                                let tex = load(ui, &format!("page-{index}"), &bitmap);
+                                let tex = load(ui, &format!("page-{}", page.0), &bitmap);
                                 self.pages.insert(page, (width_px, tex));
                                 self.error = None;
                             }
@@ -400,14 +471,87 @@ impl ReaderView {
         if missing {
             ui.ctx().request_repaint();
         }
-        if let Some(error) = &self.error {
-            ui.painter().text(
-                ui.max_rect().center_top() + Vec2::new(0.0, 20.0),
-                Align2::CENTER_TOP,
-                error,
-                font::body(),
-                Color32::from_rgb(0xC0, 0x39, 0x2B),
-            );
+    }
+
+    /// Reading mode: the current page's text, reflowed into a resizable column.
+    fn reflowed_page(&mut self, ui: &mut Ui, theme: &Theme) {
+        let page = self.session.position().current();
+        let count = self.session.position().page_count();
+        let paragraphs = match self.session.paragraphs(page) {
+            Ok(paragraphs) => {
+                self.error = None;
+                paragraphs
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                Vec::new().into()
+            }
+        };
+        let size = self.session.text_size().points();
+        let padding = REFLOW_PADDING as f32;
+
+        let mut area = ScrollArea::vertical().auto_shrink(false).id_salt("reflow");
+        if self.pending_scroll.take().is_some() {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        let mut turn = None;
+        area.show(ui, |ui| {
+            if self.arrow_scroll != 0.0 {
+                ui.scroll_with_delta(Vec2::new(0.0, std::mem::take(&mut self.arrow_scroll)));
+            }
+            let available = ui.available_width();
+            let column = (size * REFLOW_COLUMN_EMS + 2.0 * padding)
+                .min(available - 2.0 * PAGE_MARGIN)
+                .max(160.0);
+            ui.add_space(PAGE_MARGIN);
+            ui.horizontal(|ui| {
+                ui.add_space(((available - column) / 2.0).max(0.0));
+                egui::Frame::new()
+                    .fill(theme.page_bg)
+                    .corner_radius(CornerRadius::same(radius::CARD))
+                    .inner_margin(egui::Margin::same(REFLOW_PADDING))
+                    .show(ui, |ui| {
+                        ui.set_width(column - 2.0 * padding);
+                        ui.vertical(|ui| {
+                            ui.label(kit::meta(theme, format!("Page {} of {count}", page.number())));
+                            ui.add_space(size * 0.6);
+                            if paragraphs.is_empty() && self.error.is_none() {
+                                ui.label(kit::meta(
+                                    theme,
+                                    "No text on this page. Reading mode needs selectable text; scanned pages have none.",
+                                ));
+                            }
+                            for paragraph in paragraphs.iter() {
+                                let text = RichText::new(paragraph)
+                                    .font(FontId::proportional(size))
+                                    .color(theme.page_ink)
+                                    .line_height(Some(size * 1.5));
+                                ui.add(egui::Label::new(text).wrap());
+                                ui.add_space(size * 0.6);
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let previous = egui::Button::new(kit::text(theme, "‹ Previous page", font::toolbar()));
+                                if ui.add_enabled(page.0 > 0, previous).clicked() {
+                                    turn = Some(false);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let next = egui::Button::new(kit::text(theme, "Next page ›", font::toolbar()));
+                                    if ui.add_enabled(page.0 + 1 < count, next).clicked() {
+                                        turn = Some(true);
+                                    }
+                                });
+                            });
+                        });
+                    });
+            });
+            // Room for the progress pill.
+            ui.add_space(PAGE_MARGIN + 72.0);
+        });
+        if let Some(forward) = turn
+            && self.session.turn_page(forward)
+        {
+            self.pending_scroll = Some(self.session.position().current());
         }
     }
 
@@ -468,23 +612,43 @@ impl ReaderView {
             )
         });
         self.arrow_scroll += scroll;
-        let percent = self.current_percent(ui);
-        if zoom_in || zoom_delta > 1.05 {
-            self.set_zoom(Zoom::zoom_in(percent));
-        } else if zoom_out || zoom_delta < 0.95 {
-            self.set_zoom(Zoom::zoom_out(percent));
-        } else if reset {
-            self.set_zoom(Zoom::Percent(100));
+        if self.session.reading_mode() {
+            // In Reading mode the zoom shortcuts change the text size instead. Ctrl+scroll
+            // sends a small zoom every frame, so gather it and step once per notch.
+            self.text_zoom *= zoom_delta;
+            let grow = zoom_in || self.text_zoom > TEXT_ZOOM_NOTCH;
+            let shrink = zoom_out || self.text_zoom < 1.0 / TEXT_ZOOM_NOTCH;
+            if grow || shrink {
+                self.text_zoom = 1.0;
+            }
+            let size = self.session.text_size();
+            if grow {
+                self.session.set_text_size(size.larger());
+            } else if shrink {
+                self.session.set_text_size(size.smaller());
+            } else if reset {
+                self.session.set_text_size(TextSize::default());
+            }
+        } else {
+            let grow = zoom_in || zoom_delta > 1.05;
+            let shrink = zoom_out || zoom_delta < 0.95;
+            let percent = self.current_percent(ui);
+            if grow {
+                self.set_zoom(Zoom::zoom_in(percent));
+            } else if shrink {
+                self.set_zoom(Zoom::zoom_out(percent));
+            } else if reset {
+                self.set_zoom(Zoom::Percent(100));
+            }
         }
-        let pos = self.session.position_mut();
         let target = if next {
-            pos.next().then(|| pos.current())
+            self.session.turn_page(true).then(|| self.session.position().current())
         } else if prev {
-            pos.previous().then(|| pos.current())
+            self.session.turn_page(false).then(|| self.session.position().current())
         } else if first {
             Some(PageIndex(0))
         } else if last {
-            Some(PageIndex(pos.page_count().saturating_sub(1)))
+            Some(PageIndex(self.session.position().page_count().saturating_sub(1)))
         } else {
             None
         };
@@ -505,6 +669,19 @@ impl ReaderView {
             // Keep the same page in view after the layout changes.
             self.pending_scroll = Some(self.session.position().current());
         }
+    }
+
+    fn set_layout(&mut self, layout: PageLayout) {
+        if layout != self.session.layout() {
+            self.session.set_layout(layout);
+            self.pending_scroll = Some(self.session.position().current());
+        }
+    }
+
+    fn set_reading_mode(&mut self, on: bool) {
+        self.session.set_reading_mode(on);
+        self.error = None;
+        self.pending_scroll = Some(self.session.position().current());
     }
 
     fn jump_to(&mut self, page: PageIndex) {
