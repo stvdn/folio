@@ -1,47 +1,74 @@
 # Folio
 
-A desktop PDF reader for Windows, written in Rust. It is also a practice project
-for **software architecture**: domain-partitioned modules with simple layers inside.
+A fast, native PDF reader for Windows, built in Rust with a calm, paper-like interface.
 
-Design: [docs/design-spec.md](docs/design-spec.md)
+Folio has a Home library that keeps your recent documents, and a tabbed Reader with
+continuous scroll, thumbnails, zoom and Light/Sepia/Dark themes. Each document reopens
+at the page where you left it.
 
-## Run it
+Underneath, the code is split by domain: each feature is its own crate, and Cargo
+enforces the boundaries between them. See [Architecture](#architecture).
 
-1. Install Rust (`rustup`), then build:
-   ```powershell
-   cargo run -p folio
-   ```
-2. Folio renders pages with **PDFium**, which is a DLL, not a Rust crate. Download a
-   prebuilt `pdfium.dll` for Windows x64 from
-   [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases)
-   (`pdfium-win-x64.tgz`, the DLL is in `bin/`) and copy it next to the executable:
-   `target\debug\pdfium.dll` (and `target\release\` for release builds).
-   Without it, the app opens, but opening a PDF shows "PDFium library not found".
+## Features
 
-Tests (no PDFium needed, they use in-memory fakes):
+- **Library:** "Continue reading", a grid or list of recent documents, starred documents,
+  collections, and watched folders. Search them with Ctrl+K.
+- **Opening files:** from the file dialog (Ctrl+O), by drag and drop, or from the command line.
+- **Reader:** tabs, continuous scroll, page thumbnails, a page box, and a reading-progress pill.
+- **Navigation:** ←/→ and PgUp/PgDn turn pages, ↑/↓ scroll, Home/End jump to the first or last page.
+- **Zoom:** a zoom menu, Ctrl + / − / 0, and Ctrl+scroll.
+- **Themes:** Light, Sepia and Dark, built from one set of design tokens
+  ([design spec](docs/design-spec.md)).
+- **Resume:** every document reopens at the last page you read.
 
-```powershell
-cargo test
-```
+## Tech stack
+
+| Concern | Choice |
+|---|---|
+| Language | Rust (edition 2024), Cargo workspace |
+| UI | [egui](https://github.com/emilk/egui) / eframe (immediate mode) |
+| PDF rendering | [PDFium](https://pdfium.googlesource.com/pdfium/) via `pdfium-render` |
+| File dialogs | `rfd` |
+| Persistence | JSON via `serde` / `serde_json` |
+| Errors | `thiserror` |
 
 ## Architecture
+
+Folio is a **modular monolith**. Code is grouped by business domain (library, viewer,
+bookmarks, search), not by technical layer. Each domain is a crate with a small public
+facade, and the layers live inside each crate.
+
+### Why this design
+
+- **Changes stay in one place.** A feature like "remember the last page" touches the
+  `library` crate and nothing else.
+- **The compiler enforces the boundaries.** A crate can only use what its `Cargo.toml`
+  declares, so `viewer` can't reach into `library` even by accident.
+- **The core logic is easy to test.** Domain logic is pure, and the use cases depend
+  on traits (ports). The tests run against in-memory fakes, with no PDFium and no file system.
+- **The PDF engine can be swapped.** PDFium is used only in infrastructure adapters.
+  Replacing it means rewriting those adapters, not the app.
+
+### Workspace
 
 ```
 folio/
 ├── Cargo.toml              workspace
-├── docs/design-spec.md
+├── docs/design-spec.md     colors, type, components, screens
 └── crates/
     ├── app/                executable: composition root + window shell (tabs)
     ├── shared/             shared kernel: DocumentId, PageIndex, DocumentBytes
-    ├── ui-kit/             technical: design tokens (Light/Sepia/Dark) + widgets
-    ├── pdf-engine/         technical: thin PDFium wrapper, no Folio concepts
-    ├── library/            domain module: open files, recent documents, Home screen
-    ├── viewer/             domain module: pages, navigation, zoom, Reader screen
-    ├── bookmarks/          domain module (stub)
-    └── search/             domain module (stub)
+    ├── ui-kit/             design tokens (Light/Sepia/Dark) + reusable widgets
+    ├── pdf-engine/         thin PDFium wrapper, no Folio concepts
+    ├── library/            domain: open files, recent documents, Home screen
+    ├── viewer/             domain: pages, navigation, zoom, Reader screen
+    ├── bookmarks/          domain: planned
+    └── search/             domain: planned
 ```
 
-Every domain module has the same inside:
+### Inside a domain crate
+
+Every domain crate has the same layout:
 
 ```
 src/
@@ -49,22 +76,8 @@ src/
 ├── domain/             entities and rules: pure, unit-tested, no I/O
 ├── application/        use cases + ports (traits the module needs)
 ├── infrastructure/     adapters that implement the ports (files, JSON, PDFium)
-└── ui/                 egui views; report user intent, never do I/O themselves
+└── ui/                 egui views: report user intent, never do I/O
 ```
-
-### Rules
-
-**Between crates** (Cargo enforces these):
-
-| Crate | May depend on |
-|---|---|
-| `shared` | nothing (only `serde`) |
-| `ui-kit`, `pdf-engine` | external libraries only |
-| domain modules | `shared`, `ui-kit`; `pdf-engine` only from `infrastructure/` |
-| domain modules on each other | **never**: they talk through `app` |
-| `app` | everything |
-
-**Inside a module** (discipline, the compiler can't check this):
 
 ```
 ui ──► application ──► domain
@@ -74,14 +87,29 @@ ui ──► application ──► domain
 
 - `domain` imports nothing from the other layers.
 - `application` defines the ports and never imports `infrastructure`.
-- Layers are private `mod`s; `lib.rs` re-exports the facade and a `build`/`open` factory.
+- The layers are private modules. `lib.rs` re-exports only the public API: a
+  `build`/`open` factory plus the types callers need (views, actions, events, value types).
 
-### How modules talk
+### Dependency rules
 
-The app shell is the only place that knows several modules:
+| Crate | May depend on |
+|---|---|
+| `shared` | nothing (only `serde`) |
+| `ui-kit`, `pdf-engine` | external libraries only |
+| domain crates | `shared`, `ui-kit`, `pdf-engine` |
+| domain crates on each other | **never**: they talk through `app` |
+| `app` | any crate it wires together |
+
+Cargo enforces these rules between crates: a crate can't import what its `Cargo.toml`
+doesn't declare. Inside a domain crate, only `infrastructure/` uses `pdf-engine`. That rule
+is a convention, because Cargo can't check which module of a crate uses a dependency.
+
+### How the domains talk
+
+The app shell is the only code that knows several domains. It passes data between them:
 
 ```rust
-// crates/app/src/main.rs
+// crates/app/src/main.rs (simplified: error handling omitted)
 let opened = self.library.open(path)?;                          // library reads + records it
 let reader = folio_viewer::open(&opened.document, opened.title, opened.resume_at)?;
 ...
@@ -89,26 +117,46 @@ ReaderEvent::PageChanged { id, page, page_count } =>            // viewer report
     self.library.record_progress(&id, page, page_count)         // library remembers
 ```
 
-`viewer` doesn't know `library` exists, and `library` doesn't know `viewer` exists.
+`viewer` doesn't know that `library` exists, and `library` doesn't know about `viewer`.
+A new feature plugs in the same way: a new crate, plus a few lines of wiring in `app`.
 
-### Checks you can do
+## Getting started
 
-- Delete `crates/bookmarks`: nothing but the workspace notices.
-- `cargo test -p folio-library` / `-p folio-viewer`: use cases tested with fakes.
-- Try `use folio_viewer::...` inside `library`: it won't compile (not a dependency).
+### Requirements
 
-## Status
+- Windows 10/11 (x64)
+- Rust toolchain via [rustup](https://rustup.rs/)
+- `pdfium.dll`: PDFium is a native library, not a Rust crate
 
-Working: Home (continue reading, recent grid/list, drop zone), open via dialog,
-drag-and-drop, command line or Ctrl+O, tabs, continuous scroll, page box, page
-thumbnails, keyboard navigation (←/→ and PgUp/PgDn turn pages, ↑/↓ scroll, Home/End), zoom menu and shortcuts (Ctrl +/−/0, Ctrl+scroll), progress pill,
-Light/Sepia/Dark themes, resume at last page.
+### Build and run
 
-Not yet: bookmarks, search/Find, markup and highlights, notes, contents (outline),
-reading mode, page layouts, print, share, default-app prompt, custom title bar,
-Inter/Literata fonts.
+1. Download a prebuilt PDFium for Windows x64 from
+   [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases)
+   (`pdfium-win-x64.tgz`; the DLL is in `bin/`).
+2. Copy `pdfium.dll` next to the executable: `target\debug\` (and `target\release\`
+   for release builds).
+3. Run:
 
-Next exercises:
-1. `bookmarks`: implement the module and wire it in `app` without touching `viewer`.
-2. `search`: its own `TextSource` port, adapted from `pdf-engine` in its `infrastructure/`.
-3. Move page rendering to a background thread inside `viewer` (no other crate should change).
+   ```powershell
+   cargo run -p folio
+   ```
+
+Without the DLL, the app still opens, but opening a PDF shows "PDFium library not found".
+
+### Tests
+
+The tests use in-memory fakes, so they don't need PDFium:
+
+```powershell
+cargo test
+```
+
+## Roadmap
+
+- **Bookmarks:** implement the `bookmarks` crate and wire it into `app` without touching `viewer`.
+- **Search / Find:** give `search` its own `TextSource` port, implemented with `pdf-engine`
+  in its infrastructure layer.
+- **Background rendering:** render pages on a worker thread inside `viewer`, with no
+  changes outside it.
+- Later: highlights and notes, document outline, reading mode, page layouts, print, a custom
+  title bar, and the Inter/Literata fonts from the design spec.
