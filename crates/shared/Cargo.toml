@@ -1,0 +1,9 @@
+[package]
+name = "folio-shared"
+description = "Shared kernel: the few tiny types every module agrees on. Keep it small."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }

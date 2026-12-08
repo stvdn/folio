@@ -1,0 +1,13 @@
+[package]
+name = "folio-viewer"
+description = "Domain module: showing pages, navigation and zoom."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+folio-shared = { workspace = true }
+folio-ui-kit = { workspace = true }
+folio-pdf-engine = { workspace = true }
+egui = { workspace = true }
+thiserror = { workspace = true }

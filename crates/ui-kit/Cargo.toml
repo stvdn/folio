@@ -1,0 +1,9 @@
+[package]
+name = "folio-ui-kit"
+description = "Technical crate: Folio's design tokens (colors, type, radii) and small reusable widgets."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+egui = { workspace = true }

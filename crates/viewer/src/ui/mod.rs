@@ -1,0 +1,528 @@
+//! UI: the Reader screen (spec §5 "Reader"): toolbar, pages sidebar,
+//! continuous-scroll document and the floating progress pill.
+
+use crate::application::{Bitmap, ReadingSession};
+use crate::domain::{PAGE_MARGIN, Zoom};
+use egui::{
+    Align, Align2, Color32, ColorImage, CornerRadius, Key, Layout, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
+};
+use folio_shared::{DocumentId, PageIndex};
+use folio_ui_kit::{self as kit, Theme, ThemeKind, font, radius, size};
+use std::collections::HashMap;
+
+/// Things the reader tells the app shell about.
+pub enum ReaderEvent {
+    PageChanged {
+        id: DocumentId,
+        page: PageIndex,
+        page_count: usize,
+    },
+    ThemeChanged(ThemeKind),
+}
+
+const PAGE_GAP: f32 = 16.0;
+/// Thumbnail width with two columns; one column uses the wider size.
+const THUMB_WIDTH_TWO: f32 = 96.0;
+const THUMB_WIDTH_ONE: f32 = 160.0;
+/// New page renders per frame; more are spread over the next frames.
+const RENDERS_PER_FRAME: usize = 2;
+/// Points scrolled per Up/Down arrow press.
+const ARROW_SCROLL_STEP: f32 = 60.0;
+
+pub struct ReaderView {
+    session: ReadingSession,
+    pages: HashMap<PageIndex, (u32, TextureHandle)>,
+    thumbs: HashMap<PageIndex, TextureHandle>,
+    page_input: String,
+    show_sidebar: bool,
+    /// Thumbnails per row in the Pages sidebar: 1 or 2.
+    thumb_columns: usize,
+    pending_scroll: Option<PageIndex>,
+    /// Vertical scroll requested by Up/Down arrows, applied in `document`.
+    arrow_scroll: f32,
+    last_reported: Option<PageIndex>,
+    error: Option<String>,
+}
+
+impl ReaderView {
+    pub fn new(session: ReadingSession) -> Self {
+        let start = session.position().current();
+        Self {
+            session,
+            pages: HashMap::new(),
+            thumbs: HashMap::new(),
+            page_input: String::new(),
+            show_sidebar: true,
+            thumb_columns: 1,
+            pending_scroll: Some(start),
+            arrow_scroll: 0.0,
+            last_reported: None,
+            error: None,
+        }
+    }
+
+    pub fn id(&self) -> &DocumentId {
+        self.session.id()
+    }
+
+    pub fn title(&self) -> &str {
+        self.session.title()
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, theme: &Theme) -> Vec<ReaderEvent> {
+        let mut events = Vec::new();
+        self.handle_shortcuts(ui);
+
+        egui::Panel::top("reader_toolbar")
+            .frame(egui::Frame::new().fill(theme.toolbar).inner_margin(egui::Margin::symmetric(10, 6)))
+            .exact_size(size::TOOLBAR_HEIGHT)
+            .show(ui, |ui| self.toolbar(ui, theme, &mut events));
+
+        if self.show_sidebar {
+            egui::Panel::left("reader_sidebar")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme.sidebar)
+                        .stroke(Stroke::new(1.0, theme.line))
+                        .inner_margin(egui::Margin::same(12)),
+                )
+                .exact_size(248.0)
+                .show(ui, |ui| self.sidebar(ui, theme));
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme.shell_bg))
+            .show(ui, |ui| {
+                self.document(ui, theme);
+                self.progress_pill(ui, theme);
+            });
+
+        let current = self.session.position().current();
+        if self.last_reported != Some(current) {
+            self.last_reported = Some(current);
+            events.push(ReaderEvent::PageChanged {
+                id: self.session.id().clone(),
+                page: current,
+                page_count: self.session.position().page_count(),
+            });
+        }
+        events
+    }
+
+    // ---- Toolbar -----------------------------------------------------------
+
+    fn toolbar(&mut self, ui: &mut Ui, theme: &Theme, events: &mut Vec<ReaderEvent>) {
+        ui.horizontal_centered(|ui| {
+            if kit::tool_button(ui, theme, "☰").on_hover_text("Toggle sidebar").clicked() {
+                self.show_sidebar = !self.show_sidebar;
+            }
+
+            // Page box: "108 of 318", typeable.
+            let count = self.session.position().page_count();
+            let edit = egui::TextEdit::singleline(&mut self.page_input)
+                .desired_width(44.0)
+                .align(Align2::CENTER_CENTER)
+                .font(font::toolbar());
+            let response = ui.add(edit);
+            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if let Some(page) = self.session.position().parse_page_input(&self.page_input) {
+                    self.jump_to(page);
+                }
+            }
+            if !response.has_focus() {
+                self.page_input = self.session.position().current().number().to_string();
+            }
+            ui.label(kit::meta(theme, format!("of {count}")));
+
+            // Right side first (right-to-left), then the centered zoom control.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for label in ["Share", "Print"] {
+                    ui.add_enabled(false, egui::Button::new(RichText::new(label).font(font::toolbar())).frame(false))
+                        .on_disabled_hover_text("Not implemented yet");
+                }
+                ui.menu_button(RichText::new("Aa").font(font::body()).strong(), |ui| {
+                    self.view_options(ui, theme, events);
+                });
+                for label in ["Find", "Markup"] {
+                    ui.add_enabled(false, egui::Button::new(RichText::new(label).font(font::toolbar())).frame(false))
+                        .on_disabled_hover_text("Not implemented yet");
+                }
+
+                let free = ui.available_width();
+                ui.add_space((free / 2.0 - 110.0).max(0.0));
+                self.zoom_control(ui, theme);
+            });
+        });
+    }
+
+    fn zoom_control(&mut self, ui: &mut Ui, theme: &Theme) {
+        // Laid out right-to-left: "+", the menu, then "−".
+        let percent = self.current_percent(ui);
+        if kit::tool_button(ui, theme, "+").on_hover_text("Zoom in (Ctrl +)").clicked() {
+            self.set_zoom(Zoom::zoom_in(percent));
+        }
+        let label = match self.session.zoom() {
+            Zoom::Percent(_) => format!("{percent:.0}% ▾"),
+            other => format!("{} ▾", other.label()),
+        };
+        ui.menu_button(RichText::new(label).font(font::toolbar()), |ui| {
+            for zoom in [
+                Zoom::FitWidth,
+                Zoom::FitPage,
+                Zoom::Percent(75),
+                Zoom::Percent(100),
+                Zoom::Percent(125),
+                Zoom::Percent(150),
+            ] {
+                let mut text = zoom.label();
+                if zoom == Zoom::Percent(100) {
+                    text.push_str("   Ctrl+0");
+                }
+                if ui.selectable_label(self.session.zoom() == zoom, text).clicked() {
+                    self.set_zoom(zoom);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.label(kit::meta(theme, "Ctrl + scroll or Ctrl +/− also zooms"));
+        });
+        if kit::tool_button(ui, theme, "−").on_hover_text("Zoom out (Ctrl −)").clicked() {
+            self.set_zoom(Zoom::zoom_out(percent));
+        }
+    }
+
+    fn view_options(&mut self, ui: &mut Ui, theme: &Theme, events: &mut Vec<ReaderEvent>) {
+        ui.set_min_width(260.0);
+        ui.label(kit::meta(theme, "Theme"));
+        ui.horizontal(|ui| {
+            for kind in ThemeKind::ALL {
+                let t = Theme::get(kind);
+                let selected = kind == theme.kind;
+                let button = egui::Button::new(RichText::new(kind.label()).color(t.ink).font(font::toolbar()))
+                    .fill(t.page_bg)
+                    .stroke(Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { theme.accent } else { theme.line }))
+                    .corner_radius(CornerRadius::same(radius::BUTTON))
+                    .min_size(Vec2::new(76.0, 48.0));
+                if ui.add(button).clicked() && !selected {
+                    events.push(ReaderEvent::ThemeChanged(kind));
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(kit::meta(theme, "Page layout and Reading mode are not implemented yet."));
+    }
+
+    // ---- Sidebar (Pages) -----------------------------------------------------
+
+    fn sidebar(&mut self, ui: &mut Ui, theme: &Theme) {
+        ui.horizontal(|ui| {
+            ui.label(kit::text(theme, "Pages", font::body()).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut columns = self.thumb_columns;
+                let response = kit::segmented(ui, theme, &mut columns, &[(2, "Two"), (1, "One")]);
+                if response {
+                    self.thumb_columns = columns;
+                    self.thumbs.clear(); // re-render at the new thumbnail width
+                }
+            })
+            .response
+            .on_hover_text("Pages per row");
+        });
+        ui.add_space(8.0);
+
+        let count = self.session.position().page_count();
+        let current = self.session.position().current();
+        let ref_size = self.session.reference_size();
+        let columns = self.thumb_columns;
+        let thumb_w = if columns == 1 { THUMB_WIDTH_ONE } else { THUMB_WIDTH_TWO };
+        let thumb_h = thumb_w * ref_size.1 / ref_size.0;
+        let row_h = thumb_h + 28.0;
+        let rows = count.div_ceil(columns);
+        let ppp = ui.ctx().pixels_per_point();
+        let mut budget = 1usize;
+        let mut clicked = None;
+
+        ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, rows, |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    // Center the row in the sidebar.
+                    let row_w = columns as f32 * (thumb_w + 8.0) + (columns - 1) as f32 * ui.spacing().item_spacing.x;
+                    ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
+                    for col in 0..columns {
+                        let page = PageIndex(row * columns + col);
+                        if page.0 >= count {
+                            break;
+                        }
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(thumb_w + 8.0, row_h - 4.0), Sense::click());
+                        let page_rect = Rect::from_min_size(rect.min + Vec2::new(4.0, 4.0), Vec2::new(thumb_w, thumb_h));
+
+                        if !self.thumbs.contains_key(&page) && budget > 0 {
+                            budget -= 1;
+                            let width_px = (thumb_w * ppp).round() as u32;
+                            if let Ok(bitmap) = self.session.render(page, width_px) {
+                                let tex = load(ui, &format!("thumb-{}", page.0), &bitmap);
+                                self.thumbs.insert(page, tex);
+                            }
+                        }
+
+                        let painter = ui.painter();
+                        painter.rect_filled(page_rect, radius::PAGE, theme.page_bg);
+                        if let Some(tex) = self.thumbs.get(&page) {
+                            painter.image(tex.id(), page_rect, uv(), Color32::WHITE);
+                        }
+                        let is_current = page == current;
+                        let ring = if is_current { Stroke::new(2.5, theme.accent) } else { Stroke::new(1.0, theme.line) };
+                        painter.rect_stroke(page_rect.expand(1.5), radius::PAGE + 1, ring, egui::StrokeKind::Outside);
+
+                        let number = page.number().to_string();
+                        let center = Pos2::new(page_rect.center().x, page_rect.bottom() + 13.0);
+                        if is_current {
+                            let pill = Rect::from_center_size(center, Vec2::new(10.0 + 7.0 * number.len() as f32, 16.0));
+                            painter.rect_filled(pill, radius::PILL, theme.accent);
+                            painter.text(center, Align2::CENTER_CENTER, number, font::small(), theme.on_accent());
+                        } else {
+                            painter.text(center, Align2::CENTER_CENTER, number, font::small(), theme.ink_2);
+                        }
+                        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            clicked = Some(page);
+                        }
+                    }
+                });
+            }
+        });
+
+        if self.thumbs.len() < count {
+            ui.ctx().request_repaint();
+        }
+        if let Some(page) = clicked {
+            self.jump_to(page);
+        }
+    }
+
+    // ---- Document (continuous scroll) ------------------------------------------
+
+    fn document(&mut self, ui: &mut Ui, theme: &Theme) {
+        let viewport_size = ui.available_size();
+        let scale = self.session.scale((viewport_size.x, viewport_size.y));
+        let ppp = ui.ctx().pixels_per_point();
+
+        // Layout every page once per frame: cheap, it is just arithmetic.
+        let mut y = PAGE_MARGIN;
+        let mut max_w: f32 = 0.0;
+        let layout: Vec<(f32, Vec2)> = self
+            .session
+            .page_sizes()
+            .iter()
+            .map(|&(w, h)| {
+                let size = Vec2::new(w * scale, h * scale);
+                let top = y;
+                y += size.y + PAGE_GAP;
+                max_w = max_w.max(size.x);
+                (top, size)
+            })
+            .collect();
+        let total = Vec2::new(max_w + 2.0 * PAGE_MARGIN, y + PAGE_MARGIN);
+
+        let mut area = ScrollArea::both().auto_shrink(false);
+        if let Some(page) = self.pending_scroll.take() {
+            if let Some((top, _)) = layout.get(page.0) {
+                area = area.vertical_scroll_offset((top - PAGE_MARGIN).max(0.0));
+            }
+        }
+
+        let mut budget = RENDERS_PER_FRAME;
+        let mut missing = false;
+        let mut visible = (usize::MAX, 0usize);
+
+        area.show_viewport(ui, |ui, viewport| {
+            let content_w = total.x.max(viewport.width());
+            ui.set_min_size(Vec2::new(content_w, total.y));
+            let origin = ui.min_rect().min;
+            if self.arrow_scroll != 0.0 {
+                ui.scroll_with_delta(Vec2::new(0.0, std::mem::take(&mut self.arrow_scroll)));
+            }
+
+            // Current page = the page under the viewport's upper third.
+            let probe = viewport.top() + viewport.height() / 3.0;
+            if let Some(index) = layout.iter().rposition(|(top, _)| *top <= probe) {
+                self.session.position_mut().go_to(PageIndex(index));
+            }
+
+            for (index, (top, size)) in layout.iter().enumerate() {
+                if top + size.y < viewport.top() - 200.0 || *top > viewport.bottom() + 200.0 {
+                    continue;
+                }
+                visible = (visible.0.min(index), visible.1.max(index));
+                let page = PageIndex(index);
+                let x = (content_w - size.x) / 2.0;
+                let rect = Rect::from_min_size(origin + Vec2::new(x, *top), *size);
+
+                // Render (or re-render after zoom) within the per-frame budget.
+                let width_px = quantize((size.x * ppp).round() as u32);
+                let fresh = self.pages.get(&page).is_some_and(|(w, _)| *w == width_px);
+                if !fresh {
+                    if budget > 0 {
+                        budget -= 1;
+                        match self.session.render(page, width_px) {
+                            Ok(bitmap) => {
+                                let tex = load(ui, &format!("page-{index}"), &bitmap);
+                                self.pages.insert(page, (width_px, tex));
+                                self.error = None;
+                            }
+                            Err(e) => self.error = Some(e.to_string()),
+                        }
+                    } else {
+                        missing = true;
+                    }
+                }
+
+                let painter = ui.painter();
+                painter.rect_filled(rect.translate(Vec2::new(0.0, 2.0)).expand(2.0), radius::PAGE + 2, Color32::from_black_alpha(18));
+                painter.rect_filled(rect, radius::PAGE, theme.page_bg);
+                if let Some((_, tex)) = self.pages.get(&page) {
+                    let tint = if theme.kind == ThemeKind::Dark {
+                        Color32::from_gray(225) // soften white pages in dark mode
+                    } else {
+                        Color32::WHITE
+                    };
+                    painter.image(tex.id(), rect, uv(), tint);
+                }
+            }
+        });
+
+        // Free textures far from what is on screen.
+        if visible.0 != usize::MAX {
+            let keep = visible.0.saturating_sub(6)..=visible.1 + 6;
+            self.pages.retain(|p, _| keep.contains(&p.0));
+        }
+        if missing {
+            ui.ctx().request_repaint();
+        }
+        if let Some(error) = &self.error {
+            ui.painter().text(
+                ui.max_rect().center_top() + Vec2::new(0.0, 20.0),
+                Align2::CENTER_TOP,
+                error,
+                font::body(),
+                Color32::from_rgb(0xC0, 0x39, 0x2B),
+            );
+        }
+    }
+
+    fn progress_pill(&mut self, ui: &mut Ui, theme: &Theme) {
+        let count = self.session.position().page_count();
+        if count < 2 {
+            return;
+        }
+        let mut number = self.session.position().current().number();
+        egui::Area::new(egui::Id::unique(("progress_pill", self.session.id())))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -20.0))
+            .constrain_to(ui.max_rect())
+            .show(ui.ctx(), |ui| {
+                kit::popover(theme)
+                    .corner_radius(CornerRadius::same(radius::PILL))
+                    .inner_margin(egui::Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(388.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 250.0;
+                            let slider = egui::Slider::new(&mut number, 1..=count).show_value(false);
+                            if ui.add(slider).changed() {
+                                self.jump_to(PageIndex(number - 1));
+                            }
+                            ui.label(kit::meta(
+                                theme,
+                                format!("{:.0}% · page {} of {}", self.session.position().progress() * 100.0, number, count),
+                            ));
+                        });
+                    });
+            });
+    }
+
+    // ---- Input -------------------------------------------------------------------
+
+    fn handle_shortcuts(&mut self, ui: &mut Ui) {
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        let (zoom_delta, zoom_in, zoom_out, reset, next, prev, first, last, scroll) = ui.input(|i| {
+            let ctrl = i.modifiers.command;
+            let arrows = !typing && !ctrl;
+            let mut scroll = 0.0;
+            if arrows && i.key_pressed(Key::ArrowDown) {
+                scroll -= ARROW_SCROLL_STEP;
+            }
+            if arrows && i.key_pressed(Key::ArrowUp) {
+                scroll += ARROW_SCROLL_STEP;
+            }
+            (
+                i.zoom_delta(),
+                ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
+                ctrl && i.key_pressed(Key::Minus),
+                ctrl && i.key_pressed(Key::Num0),
+                !typing && (i.key_pressed(Key::PageDown) || (arrows && i.key_pressed(Key::ArrowRight))),
+                !typing && (i.key_pressed(Key::PageUp) || (arrows && i.key_pressed(Key::ArrowLeft))),
+                !typing && i.key_pressed(Key::Home),
+                !typing && i.key_pressed(Key::End),
+                scroll,
+            )
+        });
+        self.arrow_scroll += scroll;
+        let percent = self.current_percent(ui);
+        if zoom_in || zoom_delta > 1.05 {
+            self.set_zoom(Zoom::zoom_in(percent));
+        } else if zoom_out || zoom_delta < 0.95 {
+            self.set_zoom(Zoom::zoom_out(percent));
+        } else if reset {
+            self.set_zoom(Zoom::Percent(100));
+        }
+        let pos = self.session.position_mut();
+        let target = if next {
+            pos.next().then(|| pos.current())
+        } else if prev {
+            pos.previous().then(|| pos.current())
+        } else if first {
+            Some(PageIndex(0))
+        } else if last {
+            Some(PageIndex(pos.page_count().saturating_sub(1)))
+        } else {
+            None
+        };
+        if let Some(page) = target {
+            self.jump_to(page);
+        }
+    }
+
+    fn current_percent(&self, ui: &Ui) -> f32 {
+        let size = ui.ctx().content_rect().size();
+        let sidebar = if self.show_sidebar { 248.0 } else { 0.0 };
+        Zoom::percent_for_scale(self.session.scale((size.x - sidebar, size.y)))
+    }
+
+    fn set_zoom(&mut self, zoom: Zoom) {
+        if zoom != self.session.zoom() {
+            self.session.set_zoom(zoom);
+            // Keep the same page in view after the layout changes.
+            self.pending_scroll = Some(self.session.position().current());
+        }
+    }
+
+    fn jump_to(&mut self, page: PageIndex) {
+        self.session.position_mut().go_to(page);
+        self.pending_scroll = Some(self.session.position().current());
+    }
+}
+
+/// Round render widths so tiny resizes do not trigger a re-render.
+fn quantize(width_px: u32) -> u32 {
+    (width_px.div_ceil(16) * 16).max(16)
+}
+
+fn load(ui: &Ui, name: &str, bitmap: &Bitmap) -> TextureHandle {
+    let image = ColorImage::from_rgba_unmultiplied([bitmap.width, bitmap.height], &bitmap.pixels);
+    ui.ctx().load_texture(name, image, TextureOptions::LINEAR)
+}
+
+fn uv() -> Rect {
+    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+}

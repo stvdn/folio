@@ -1,0 +1,8 @@
+[package]
+name = "folio-bookmarks"
+description = "Domain module: user bookmarks per document (not implemented yet)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

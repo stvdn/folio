@@ -1,0 +1,10 @@
+[package]
+name = "folio-pdf-engine"
+description = "Technical crate: a thin, neutral wrapper around PDFium. Knows nothing about Folio's domains."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pdfium-render = { workspace = true }
+thiserror = { workspace = true }
