@@ -47,4 +47,11 @@ impl PageSource for PdfiumPages {
                 reason: e.to_string(),
             })
     }
+
+    fn page_text(&self, page: PageIndex) -> Result<String, ViewerError> {
+        self.0.page_text(page.0).map_err(|e| ViewerError::Text {
+            page: page.number(),
+            reason: e.to_string(),
+        })
+    }
 }

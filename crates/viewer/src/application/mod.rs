@@ -1,6 +1,6 @@
 //! Application: the reading session use cases and the ports they need.
 
-use crate::domain::{Position, Zoom};
+use crate::domain::{PageLayout, Position, TextSize, Zoom, reflow};
 use folio_shared::{DocumentBytes, DocumentId, PageIndex};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -18,6 +18,8 @@ pub trait PageSource {
     /// Page size in PDF points.
     fn page_size(&self, page: PageIndex) -> Result<(f32, f32), ViewerError>;
     fn render(&self, page: PageIndex, width_px: u32) -> Result<Bitmap, ViewerError>;
+    /// The page's text, one PDF text line per line.
+    fn page_text(&self, page: PageIndex) -> Result<String, ViewerError>;
 }
 
 pub struct Bitmap {
@@ -35,12 +37,16 @@ pub enum ViewerError {
     Open(String),
     #[error("could not render page {page}: {reason}")]
     Render { page: usize, reason: String },
+    #[error("could not read the text on page {page}: {reason}")]
+    Text { page: usize, reason: String },
 }
 
 // ---- Use cases -------------------------------------------------------------
 
 /// Max rendered bitmaps kept in memory per session.
 const CACHE_CAPACITY: usize = 24;
+/// Max reflowed pages kept in memory per session; the cache is cleared when full.
+const TEXT_CACHE_CAPACITY: usize = 64;
 
 /// One open document in the reader.
 pub struct ReadingSession {
@@ -50,7 +56,12 @@ pub struct ReadingSession {
     sizes: Vec<(f32, f32)>,
     position: Position,
     zoom: Zoom,
+    layout: PageLayout,
+    reading_mode: bool,
+    text_size: TextSize,
     cache: RenderCache,
+    /// Reflowed text per page; failures are cached too, so a bad page isn't re-read every frame.
+    paragraphs: HashMap<PageIndex, Result<Arc<[String]>, ViewerError>>,
 }
 
 impl ReadingSession {
@@ -72,7 +83,11 @@ impl ReadingSession {
             sizes,
             position: Position::new(count, start),
             zoom: Zoom::FitWidth,
+            layout: PageLayout::default(),
+            reading_mode: false,
+            text_size: TextSize::default(),
             cache: RenderCache::default(),
+            paragraphs: HashMap::new(),
         })
     }
 
@@ -94,6 +109,41 @@ impl ReadingSession {
     pub fn set_zoom(&mut self, zoom: Zoom) {
         self.zoom = zoom;
     }
+    pub fn layout(&self) -> PageLayout {
+        self.layout
+    }
+    pub fn set_layout(&mut self, layout: PageLayout) {
+        self.layout = layout;
+    }
+    pub fn reading_mode(&self) -> bool {
+        self.reading_mode
+    }
+    pub fn set_reading_mode(&mut self, on: bool) {
+        self.reading_mode = on;
+    }
+    pub fn text_size(&self) -> TextSize {
+        self.text_size
+    }
+    pub fn set_text_size(&mut self, size: TextSize) {
+        self.text_size = size;
+    }
+
+    /// The layout that page turning follows: Reading mode shows one page at a time.
+    pub fn effective_layout(&self) -> PageLayout {
+        if self.reading_mode { PageLayout::Single } else { self.layout }
+    }
+
+    /// Use case: turn to the next or previous page (or spread). Returns true if it moved.
+    pub fn turn_page(&mut self, forward: bool) -> bool {
+        let layout = self.effective_layout();
+        let current = self.position.current();
+        let target = if forward {
+            layout.next(current, self.position.page_count())
+        } else {
+            layout.previous(current)
+        };
+        self.position.go_to(target)
+    }
 
     /// Size in PDF points of every page.
     pub fn page_sizes(&self) -> &[(f32, f32)] {
@@ -110,7 +160,7 @@ impl ReadingSession {
     }
 
     pub fn scale(&self, viewport: (f32, f32)) -> f32 {
-        self.zoom.scale(viewport, self.reference_size())
+        self.layout.scale(self.zoom, viewport, self.reference_size())
     }
 
     /// Use case: get a page bitmap at a pixel width, from cache if possible.
@@ -122,6 +172,19 @@ impl ReadingSession {
         let bitmap = Arc::new(self.source.render(page, width_px)?);
         self.cache.put(key, bitmap.clone());
         Ok(bitmap)
+    }
+
+    /// Use case: a page's text as reflowable paragraphs, for Reading mode.
+    pub fn paragraphs(&mut self, page: PageIndex) -> Result<Arc<[String]>, ViewerError> {
+        if let Some(hit) = self.paragraphs.get(&page) {
+            return hit.clone();
+        }
+        let result = self.source.page_text(page).map(|text| reflow(&text).into());
+        if self.paragraphs.len() >= TEXT_CACHE_CAPACITY {
+            self.paragraphs.clear();
+        }
+        self.paragraphs.insert(page, result.clone());
+        result
     }
 
     pub fn is_cached(&self, page: PageIndex, width_px: u32) -> bool {
@@ -166,6 +229,7 @@ mod tests {
     struct FakeSource {
         pages: usize,
         renders: Rc<Cell<usize>>,
+        text_reads: Rc<Cell<usize>>,
     }
     impl PageSource for FakeSource {
         fn page_count(&self) -> usize {
@@ -182,14 +246,21 @@ mod tests {
                 pixels: vec![0; width_px as usize * 4],
             })
         }
+        fn page_text(&self, page: PageIndex) -> Result<String, ViewerError> {
+            self.text_reads.set(self.text_reads.get() + 1);
+            Ok(format!("Heading {}
+
+Body text of the page.", page.number()))
+        }
     }
 
-    struct FakeOpener(Rc<Cell<usize>>);
+    struct FakeOpener(Rc<Cell<usize>>, Rc<Cell<usize>>);
     impl DocumentOpener for FakeOpener {
         fn open(&self, _: &DocumentBytes) -> Result<Box<dyn PageSource>, ViewerError> {
             Ok(Box::new(FakeSource {
                 pages: 40,
                 renders: self.0.clone(),
+                text_reads: self.1.clone(),
             }))
         }
     }
@@ -199,7 +270,7 @@ mod tests {
             id: DocumentId::from_path("a.pdf"),
             bytes: Arc::from(b"%PDF".to_vec()),
         };
-        ReadingSession::open(&FakeOpener(renders), &doc, "a".into(), PageIndex(start)).unwrap()
+        ReadingSession::open(&FakeOpener(renders, Rc::new(Cell::new(0))), &doc, "a".into(), PageIndex(start)).unwrap()
     }
 
     #[test]
@@ -229,5 +300,36 @@ mod tests {
         }
         assert!(!s.is_cached(PageIndex(0), 100));
         assert!(s.is_cached(PageIndex(CACHE_CAPACITY), 100));
+    }
+
+    #[test]
+    fn turning_pages_follows_the_layout() {
+        let mut s = session(Rc::new(Cell::new(0)), 5);
+        assert!(s.turn_page(true));
+        assert_eq!(s.position().current(), PageIndex(6));
+        s.set_layout(PageLayout::TwoPage);
+        assert!(s.turn_page(true));
+        assert_eq!(s.position().current(), PageIndex(8));
+        assert!(s.turn_page(false));
+        assert_eq!(s.position().current(), PageIndex(6));
+        s.set_reading_mode(true);
+        assert_eq!(s.effective_layout(), PageLayout::Single);
+        assert!(s.turn_page(true));
+        assert_eq!(s.position().current(), PageIndex(7));
+    }
+
+    #[test]
+    fn paragraphs_are_reflowed_and_cached() {
+        let reads = Rc::new(Cell::new(0));
+        let doc = DocumentBytes {
+            id: DocumentId::from_path("a.pdf"),
+            bytes: Arc::from(b"%PDF".to_vec()),
+        };
+        let opener = FakeOpener(Rc::new(Cell::new(0)), reads.clone());
+        let mut s = ReadingSession::open(&opener, &doc, "a".into(), PageIndex(0)).unwrap();
+        let paragraphs = s.paragraphs(PageIndex(2)).unwrap();
+        assert_eq!(&paragraphs[..], ["Heading 3", "Body text of the page."]);
+        s.paragraphs(PageIndex(2)).unwrap();
+        assert_eq!(reads.get(), 1);
     }
 }
