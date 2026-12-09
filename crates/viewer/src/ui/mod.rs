@@ -11,6 +11,7 @@ use egui::{
 use folio_shared::{DocumentId, PageIndex};
 use folio_ui_kit::{self as kit, Theme, ThemeKind, font, radius, size};
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// Things the reader tells the app shell about.
 pub enum ReaderEvent {
@@ -45,6 +46,10 @@ pub struct ReaderView {
     /// Thumbnails per row in the Pages sidebar: 1 or 2.
     thumb_columns: usize,
     pending_scroll: Option<PageIndex>,
+    /// Thumbnail rows visible in the Pages sidebar last frame.
+    thumb_rows: Range<usize>,
+    /// The page the sidebar last scrolled to follow.
+    thumbs_followed: Option<PageIndex>,
     /// Vertical scroll requested by Up/Down arrows, applied in `document`.
     arrow_scroll: f32,
     /// Ctrl+scroll zoom gathered across frames; Reading mode steps the text size once per notch.
@@ -64,6 +69,8 @@ impl ReaderView {
             show_sidebar: true,
             thumb_columns: 1,
             pending_scroll: Some(start),
+            thumb_rows: 0..0,
+            thumbs_followed: None,
             arrow_scroll: 0.0,
             text_zoom: 1.0,
             last_reported: None,
@@ -280,6 +287,7 @@ impl ReaderView {
                 if response {
                     self.thumb_columns = columns;
                     self.thumbs.clear(); // re-render at the new thumbnail width
+                    self.thumbs_followed = None; // rows changed: find the current page again
                 }
             })
             .response
@@ -299,7 +307,20 @@ impl ReaderView {
         let mut budget = 1usize;
         let mut clicked = None;
 
-        ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, rows, |ui, range| {
+        // Follow the current page when it changes, unless its thumbnail is already in view.
+        let mut area = ScrollArea::vertical().id_salt(("reader_thumbs", self.session.id())).auto_shrink(false);
+        let current_row = current.0 / columns;
+        if self.thumbs_followed != Some(current) {
+            self.thumbs_followed = Some(current);
+            if !self.thumb_rows.contains(&current_row) {
+                let row_step = row_h + ui.spacing().item_spacing.y;
+                area = area.vertical_scroll_offset(current_row as f32 * row_step);
+            }
+        }
+
+        area.show_rows(ui, row_h, rows, |ui, range| {
+            // Rows at the edges may be cut off; count only fully visible ones as in view.
+            self.thumb_rows = (range.start + 1)..range.end.saturating_sub(1);
             for row in range {
                 ui.horizontal(|ui| {
                     // Center the row in the sidebar.
@@ -387,7 +408,8 @@ impl ReaderView {
         // Layout the visible pages once per frame: cheap, it is just arithmetic.
         let layout = DocumentLayout::compute(page_layout, self.session.page_sizes(), current, scale);
 
-        let mut area = ScrollArea::both().auto_shrink(false);
+        // One scroll state per document, so tabs don't inherit each other's position.
+        let mut area = ScrollArea::both().id_salt(("reader_document", self.session.id())).auto_shrink(false);
         if let Some(page) = self.pending_scroll.take() {
             // Scroll: bring the page to the top. Paged layouts: show the new page from its top.
             let offset = match page_layout {
@@ -397,6 +419,8 @@ impl ReaderView {
             if let Some(offset) = offset {
                 area = area.vertical_scroll_offset(offset.max(0.0));
             }
+            // Draw once more so the page box and progress reflect the new position.
+            ui.ctx().request_repaint();
         }
 
         let mut budget = RENDERS_PER_FRAME;
@@ -490,7 +514,7 @@ impl ReaderView {
         let size = self.session.text_size().points();
         let padding = REFLOW_PADDING as f32;
 
-        let mut area = ScrollArea::vertical().auto_shrink(false).id_salt("reflow");
+        let mut area = ScrollArea::vertical().auto_shrink(false).id_salt(("reader_reflow", self.session.id()));
         if self.pending_scroll.take().is_some() {
             area = area.vertical_scroll_offset(0.0);
         }
@@ -590,6 +614,8 @@ impl ReaderView {
     fn handle_shortcuts(&mut self, ui: &mut Ui) {
         let typing = ui.ctx().egui_wants_keyboard_input();
         let (zoom_delta, zoom_in, zoom_out, reset, next, prev, first, last, scroll) = ui.input(|i| {
+            // Count presses: several can arrive in one frame (fast typing, key repeat).
+            let presses = |key: Key| if typing { 0 } else { i.num_presses(key) };
             let ctrl = i.modifiers.command;
             let arrows = !typing && !ctrl;
             let mut scroll = 0.0;
@@ -604,8 +630,8 @@ impl ReaderView {
                 ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                 ctrl && i.key_pressed(Key::Minus),
                 ctrl && i.key_pressed(Key::Num0),
-                !typing && (i.key_pressed(Key::PageDown) || (arrows && i.key_pressed(Key::ArrowRight))),
-                !typing && (i.key_pressed(Key::PageUp) || (arrows && i.key_pressed(Key::ArrowLeft))),
+                presses(Key::PageDown) + if arrows { presses(Key::ArrowRight) } else { 0 },
+                presses(Key::PageUp) + if arrows { presses(Key::ArrowLeft) } else { 0 },
                 !typing && i.key_pressed(Key::Home),
                 !typing && i.key_pressed(Key::End),
                 scroll,
@@ -641,10 +667,12 @@ impl ReaderView {
                 self.set_zoom(Zoom::Percent(100));
             }
         }
-        let target = if next {
-            self.session.turn_page(true).then(|| self.session.position().current())
-        } else if prev {
-            self.session.turn_page(false).then(|| self.session.position().current())
+        // Turn once per press (several can arrive in one frame). Paging past the first or
+        // last page stays put instead of snapping to the page top.
+        let target = if next != prev {
+            let forward = next > prev;
+            let moved = (0..next.abs_diff(prev)).fold(false, |moved, _| self.session.turn_page(forward) || moved);
+            moved.then(|| self.session.position().current())
         } else if first {
             Some(PageIndex(0))
         } else if last {
