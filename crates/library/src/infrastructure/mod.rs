@@ -2,6 +2,7 @@
 
 use crate::application::{Clock, DocumentSource, FolderScanner, LibraryError, RecentStore, ShelfStore};
 use crate::domain::{FolderFile, RecentEntry, RecentList, Shelf};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,17 +45,30 @@ impl RecentStore for JsonRecentStore {
 /// Stores stars, collections and watched folders as JSON, e.g. `%APPDATA%\Folio\shelf.json`.
 pub struct JsonShelfStore {
     file: PathBuf,
+    /// Set when an unreadable file couldn't be moved aside: saving would overwrite it.
+    blocked: Cell<bool>,
 }
 
 impl JsonShelfStore {
     pub fn new(file: PathBuf) -> Self {
-        Self { file }
+        Self { file, blocked: Cell::new(false) }
+    }
+
+    /// `shelf.json.bak`, or `shelf.json.1.bak`, `.2.bak`, … so an older backup is never replaced.
+    fn free_backup_path(&self) -> Option<PathBuf> {
+        (0..1000)
+            .map(|n| match n {
+                0 => self.file.with_extension("json.bak"),
+                n => self.file.with_extension(format!("json.{n}.bak")),
+            })
+            .find(|path| !path.exists())
     }
 }
 
 impl ShelfStore for JsonShelfStore {
     /// `None` means "start with an empty shelf". If the file exists but can't be read or parsed,
-    /// it is moved to `shelf.json.bak` first, so the next save never overwrites the user's data.
+    /// it is moved to a free `shelf.json*.bak` first. If that fails, saving stays blocked, so the
+    /// user's data is never overwritten.
     fn load(&self) -> Option<Shelf> {
         let parsed = match std::fs::read(&self.file) {
             Ok(bytes) => serde_json::from_slice(&bytes).ok(),
@@ -62,12 +76,21 @@ impl ShelfStore for JsonShelfStore {
             Err(_) => None,
         };
         if parsed.is_none() {
-            let _ = std::fs::rename(&self.file, self.file.with_extension("json.bak"));
+            let moved = self
+                .free_backup_path()
+                .is_some_and(|backup| std::fs::rename(&self.file, backup).is_ok());
+            self.blocked.set(!moved);
         }
         parsed
     }
 
     fn save(&self, shelf: &Shelf) -> Result<(), LibraryError> {
+        if self.blocked.get() {
+            return Err(LibraryError::Save(format!(
+                "{} can't be read or moved aside, so it was left untouched",
+                self.file.display()
+            )));
+        }
         write_json(&self.file, shelf)
     }
 }
@@ -163,6 +186,38 @@ mod tests {
         assert!(store.load().is_none());
         assert!(!file.exists());
         assert_eq!(std::fs::read(dir.0.join("shelf.json.bak")).unwrap(), b"{ \"starred\": [], }");
+    }
+
+    #[test]
+    fn a_second_corrupt_shelf_keeps_the_first_backup() {
+        let dir = TempFolder::new("corrupt-twice");
+        let file = dir.0.join("shelf.json");
+        let store = JsonShelfStore::new(file.clone());
+        std::fs::write(&file, b"first").unwrap();
+        assert!(store.load().is_none());
+        std::fs::write(&file, b"second").unwrap();
+        assert!(store.load().is_none());
+
+        assert_eq!(std::fs::read(dir.0.join("shelf.json.bak")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dir.0.join("shelf.json.1.bak")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn saving_is_blocked_when_an_unreadable_shelf_cant_be_moved_aside() {
+        let dir = TempFolder::new("blocked");
+        // A folder named shelf.json can't be read as a file, and can't be renamed onto
+        // because every backup name is already taken by a file.
+        let file = dir.0.join("shelf.json");
+        std::fs::create_dir(&file).unwrap();
+        let store = JsonShelfStore::new(file.clone());
+        for n in 0..1000 {
+            let name = if n == 0 { "shelf.json.bak".to_string() } else { format!("shelf.json.{n}.bak") };
+            std::fs::write(dir.0.join(name), b"").unwrap();
+        }
+
+        assert!(store.load().is_none());
+        assert!(matches!(store.save(&Shelf::default()), Err(LibraryError::Save(_))));
+        assert!(file.is_dir());
     }
 
     #[test]
