@@ -53,7 +53,7 @@ impl JsonShelfStore {
 }
 
 impl ShelfStore for JsonShelfStore {
-    /// `None` means "start from defaults". If the file exists but can't be read or parsed,
+    /// `None` means "start with an empty shelf". If the file exists but can't be read or parsed,
     /// it is moved to `shelf.json.bak` first, so the next save never overwrites the user's data.
     fn load(&self) -> Option<Shelf> {
         let parsed = match std::fs::read(&self.file) {
@@ -107,19 +107,6 @@ impl FolderScanner for FsFolderScanner {
             })
             .collect()
     }
-}
-
-/// Folders watched on first run (spec §5 "Home": Downloads, Documents), if they exist.
-pub fn default_folders() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
-        return Vec::new();
-    };
-    let home = PathBuf::from(home);
-    ["Downloads", "Documents"]
-        .into_iter()
-        .map(|name| home.join(name))
-        .filter(|path| path.is_dir())
-        .collect()
 }
 
 pub struct SystemClock;

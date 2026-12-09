@@ -21,7 +21,7 @@ pub trait RecentStore {
 
 /// Persists stars, collections and watched folders.
 pub trait ShelfStore {
-    /// `None` on first run, so the service can apply its defaults.
+    /// `None` when nothing is saved yet, so the service starts with an empty shelf.
     fn load(&self) -> Option<Shelf>;
     fn save(&self, shelf: &Shelf) -> Result<(), LibraryError>;
 }
@@ -88,19 +88,16 @@ pub struct OpenedDocument {
 }
 
 impl LibraryService {
-    /// `default_folders` are watched on first run (no saved shelf yet).
+    /// On first run (no saved shelf yet) nothing is watched: the user adds folders.
     pub fn new(
         source: Box<dyn DocumentSource>,
         store: Box<dyn RecentStore>,
         shelf_store: Box<dyn ShelfStore>,
         scanner: Box<dyn FolderScanner>,
         clock: Box<dyn Clock>,
-        default_folders: Vec<PathBuf>,
     ) -> Self {
         let recent = store.load();
-        let shelf = shelf_store
-            .load()
-            .unwrap_or_else(|| Shelf::with_folders(default_folders));
+        let shelf = shelf_store.load().unwrap_or_default();
         let mut service = Self {
             source,
             store,
@@ -328,7 +325,6 @@ mod tests {
             Box::new(shelf),
             Box::new(FakeScanner),
             Box::new(FixedClock(100)),
-            vec![PathBuf::from("Downloads")],
         )
     }
 
@@ -365,21 +361,22 @@ mod tests {
     }
 
     #[test]
-    fn default_folders_are_watched_only_on_first_run() {
+    fn first_run_watches_no_folders_and_added_folders_persist() {
         let shelf = MemoryShelf::default();
         let mut library = service_with(MemoryStore::default(), shelf.clone());
-        assert_eq!(library.shelf().folders(), [PathBuf::from("Downloads")]);
-        assert_eq!(library.folder_count(0), 1);
+        assert!(library.shelf().folders().is_empty());
 
-        library.apply(LibraryCommand::RemoveFolder(0)).unwrap();
+        library.apply(LibraryCommand::AddFolder(PathBuf::from("Downloads"))).unwrap();
+        assert_eq!(library.folder_count(0), 1);
         let restarted = service_with(MemoryStore::default(), shelf);
-        assert!(restarted.shelf().folders().is_empty());
+        assert_eq!(restarted.shelf().folders(), [PathBuf::from("Downloads")]);
     }
 
     #[test]
     fn sections_show_their_documents() {
         let mut library = service(MemoryStore::default());
         let book = library.open(Path::new("book.pdf")).unwrap().document.id;
+        library.apply(LibraryCommand::AddFolder(PathBuf::from("Downloads"))).unwrap();
 
         library.apply(LibraryCommand::ToggleStar(book.clone())).unwrap();
         library
