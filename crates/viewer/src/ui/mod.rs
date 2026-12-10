@@ -2,7 +2,7 @@
 //! (Scroll / Single / Two-page, or reflowed text in Reading mode) and the progress pill.
 
 use crate::application::{Bitmap, ReadingSession};
-use crate::domain::{DocumentLayout, PAGE_MARGIN, PageLayout, TextSize, Zoom};
+use crate::domain::{DocumentLayout, PAGE_MARGIN, PageLayout, Strip, TextSize, Zoom, tiles};
 use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Layout, PopupCloseBehavior,
@@ -10,7 +10,7 @@ use egui::{
 };
 use folio_shared::{DocumentId, PageIndex};
 use folio_ui_kit::{self as kit, Theme, ThemeKind, font, radius, size};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Things the reader tells the app shell about.
@@ -26,8 +26,17 @@ pub enum ReaderEvent {
 /// Thumbnail width with two columns; one column uses the wider size.
 const THUMB_WIDTH_TWO: f32 = 96.0;
 const THUMB_WIDTH_ONE: f32 = 160.0;
+/// Tallest thumbnail box, as a multiple of its width; taller pages show their top part.
+const MAX_THUMB_ASPECT: f32 = 1.5;
 /// New page renders per frame; more are spread over the next frames.
 const RENDERS_PER_FRAME: usize = 2;
+/// Tallest page tile, in pixels. Tall pages are drawn as a stack of tiles, because one
+/// whole-page texture can exceed the GPU's size limit and crash the renderer.
+const TILE_PX: u32 = 2048;
+/// Extra distance above and below the viewport within which tiles are rendered, in UI points.
+const PRELOAD_MARGIN: f32 = 200.0;
+/// Tiles within this many viewport heights of the viewport keep their textures; farther ones are freed.
+const KEEP_VIEWPORTS: f32 = 2.0;
 /// Points scrolled per Up/Down arrow press.
 const ARROW_SCROLL_STEP: f32 = 60.0;
 /// Reading mode column width, in multiples of the text size (about 70 characters per line).
@@ -37,9 +46,19 @@ const REFLOW_PADDING: i8 = 36;
 /// Gathered Ctrl+scroll zoom that changes the Reading mode text size by one step.
 const TEXT_ZOOM_NOTCH: f32 = 1.25;
 
+/// One rendered tile of a page and the render it came from, so a tile left over from an
+/// older zoom is still drawn over its own part of the page until it is re-rendered.
+struct PageTile {
+    width_px: u32,
+    page_height_px: u32,
+    strip: Strip,
+    texture: TextureHandle,
+}
+
 pub struct ReaderView {
     session: ReadingSession,
-    pages: HashMap<PageIndex, (u32, TextureHandle)>,
+    /// Page tiles on the GPU by (page, tile index).
+    pages: HashMap<(PageIndex, usize), PageTile>,
     thumbs: HashMap<PageIndex, TextureHandle>,
     page_input: String,
     show_sidebar: bool,
@@ -300,10 +319,11 @@ impl ReaderView {
         let ref_size = self.session.reference_size();
         let columns = self.thumb_columns;
         let thumb_w = if columns == 1 { THUMB_WIDTH_ONE } else { THUMB_WIDTH_TWO };
-        let thumb_h = thumb_w * ref_size.1 / ref_size.0;
+        let thumb_h = thumb_w * (ref_size.1 / ref_size.0).min(MAX_THUMB_ASPECT);
         let row_h = thumb_h + 28.0;
         let rows = count.div_ceil(columns);
         let ppp = ui.ctx().pixels_per_point();
+        let max_side = ui.ctx().input(|i| i.max_texture_side).max(1) as u32;
         let mut budget = 1usize;
         let mut clicked = None;
 
@@ -337,8 +357,11 @@ impl ReaderView {
 
                         if !self.thumbs.contains_key(&page) && budget > 0 {
                             budget -= 1;
-                            let width_px = (thumb_w * ppp).round() as u32;
-                            if let Ok(bitmap) = self.session.render(page, width_px) {
+                            // Pages taller than the box show their top part; shorter ones show whole.
+                            let width_px = ((thumb_w * ppp).round().max(1.0) as u32).min(max_side);
+                            let box_px = ((thumb_h * ppp).round().max(1.0) as u32).min(max_side);
+                            let height = self.session.page_height_px(page, width_px).min(box_px);
+                            if let Ok(bitmap) = self.session.render(page, width_px, Strip { top: 0, height }) {
                                 let tex = load(ui, &format!("thumb-{}", page.0), &bitmap);
                                 self.thumbs.insert(page, tex);
                             }
@@ -347,7 +370,10 @@ impl ReaderView {
                         let painter = ui.painter();
                         painter.rect_filled(page_rect, radius::PAGE, theme.page_bg);
                         if let Some(tex) = self.thumbs.get(&page) {
-                            painter.image(tex.id(), page_rect, uv(), Color32::WHITE);
+                            let [w, h] = tex.resolution();
+                            let image_h = (thumb_w * h as f32 / w.max(1) as f32).min(thumb_h);
+                            let image_rect = Rect::from_center_size(page_rect.center(), Vec2::new(thumb_w, image_h));
+                            painter.image(tex.id(), image_rect, uv(), Color32::WHITE);
                         }
                         let is_current = page == current;
                         let ring = if is_current { Stroke::new(2.5, theme.accent) } else { Stroke::new(1.0, theme.line) };
@@ -423,9 +449,12 @@ impl ReaderView {
             ui.ctx().request_repaint();
         }
 
+        // Neither side of a texture may exceed the GPU's limit.
+        let max_side = ui.ctx().input(|i| i.max_texture_side).max(1) as u32;
+        let tile_px = TILE_PX.min(max_side);
         let mut budget = RENDERS_PER_FRAME;
         let mut missing = false;
-        let mut visible = (usize::MAX, 0usize);
+        let mut keep = HashSet::new();
 
         area.show_viewport(ui, |ui, viewport| {
             let content_w = layout.width.max(viewport.width());
@@ -443,54 +472,87 @@ impl ReaderView {
                 }
             }
 
+            let tint = if theme.kind == ThemeKind::Dark {
+                Color32::from_gray(225) // soften white pages in dark mode
+            } else {
+                Color32::WHITE
+            };
+            let (top, bottom) = (viewport.top() - PRELOAD_MARGIN, viewport.bottom() + PRELOAD_MARGIN);
+            let keep_margin = KEEP_VIEWPORTS * viewport.height();
+            let (keep_top, keep_bottom) = (viewport.top() - keep_margin, viewport.bottom() + keep_margin);
             for placed in &layout.pages {
-                if placed.y + placed.height < viewport.top() - 200.0 || placed.y > viewport.bottom() + 200.0 {
+                if placed.y + placed.height < keep_top || placed.y > keep_bottom {
                     continue;
                 }
                 let page = placed.page;
-                visible = (visible.0.min(page.0), visible.1.max(page.0));
+                let on_screen = placed.y + placed.height >= top && placed.y <= bottom;
                 let rect = Rect::from_min_size(
                     origin + Vec2::new(placed.x, placed.y),
                     Vec2::new(placed.width, placed.height),
                 );
-
-                // Render (or re-render after zoom) within the per-frame budget.
-                let width_px = quantize((placed.width * ppp).round() as u32);
-                let fresh = self.pages.get(&page).is_some_and(|(w, _)| *w == width_px);
-                if !fresh {
-                    if budget > 0 {
-                        budget -= 1;
-                        match self.session.render(page, width_px) {
-                            Ok(bitmap) => {
-                                let tex = load(ui, &format!("page-{}", page.0), &bitmap);
-                                self.pages.insert(page, (width_px, tex));
-                                self.error = None;
-                            }
-                            Err(e) => self.error = Some(e.to_string()),
-                        }
-                    } else {
-                        missing = true;
-                    }
+                if on_screen {
+                    let painter = ui.painter();
+                    painter.rect_filled(rect.translate(Vec2::new(0.0, 2.0)).expand(2.0), radius::PAGE + 2, Color32::from_black_alpha(18));
+                    painter.rect_filled(rect, radius::PAGE, theme.page_bg);
+                }
+                // A page under one pixel wide (a malformed size) has nothing to show.
+                if placed.width * ppp < 1.0 {
+                    continue;
+                }
+                let width_px = quantize((placed.width * ppp).round() as u32).min(max_side);
+                let height_px = self.session.page_height_px(page, width_px);
+                // Page pixel rows covering content y0..y1.
+                let rows = |y0: f32, y1: f32| {
+                    let px = |y: f32| {
+                        let t = f64::from((y - placed.y) / placed.height).clamp(0.0, 1.0);
+                        (t * f64::from(height_px)).round() as u32
+                    };
+                    px(y0)..px(y1)
+                };
+                for (index, _) in tiles(height_px, tile_px, rows(keep_top, keep_bottom)) {
+                    keep.insert((page, index));
+                }
+                if !on_screen {
+                    continue;
                 }
 
-                let painter = ui.painter();
-                painter.rect_filled(rect.translate(Vec2::new(0.0, 2.0)).expand(2.0), radius::PAGE + 2, Color32::from_black_alpha(18));
-                painter.rect_filled(rect, radius::PAGE, theme.page_bg);
-                if let Some((_, tex)) = self.pages.get(&page) {
-                    let tint = if theme.kind == ThemeKind::Dark {
-                        Color32::from_gray(225) // soften white pages in dark mode
-                    } else {
-                        Color32::WHITE
-                    };
-                    painter.image(tex.id(), rect, uv(), tint);
+                for (index, strip) in tiles(height_px, tile_px, rows(top, bottom)) {
+                    // Render (or re-render after zoom) within the per-frame budget.
+                    let key = (page, index);
+                    let fresh = self.pages.get(&key).is_some_and(|t| t.width_px == width_px);
+                    if !fresh {
+                        if budget > 0 {
+                            budget -= 1;
+                            match self.session.render(page, width_px, strip) {
+                                Ok(bitmap) => {
+                                    let texture = load(ui, &format!("page-{}-{index}", page.0), &bitmap);
+                                    let tile = PageTile { width_px, page_height_px: height_px, strip, texture };
+                                    self.pages.insert(key, tile);
+                                    self.error = None;
+                                }
+                                Err(e) => self.error = Some(e.to_string()),
+                            }
+                        } else {
+                            missing = true;
+                        }
+                    }
+                    if let Some(tile) = self.pages.get(&key) {
+                        // Where this tile's rows fall on the page, snapped to physical pixels
+                        // so neighbouring tiles meet without a seam.
+                        let y = |px: u32| {
+                            let y = rect.top() + rect.height() * px as f32 / tile.page_height_px as f32;
+                            (y * ppp).round() / ppp
+                        };
+                        let band = Rect::from_x_y_ranges(rect.x_range(), y(tile.strip.top)..=y(tile.strip.top + tile.strip.height));
+                        ui.painter().image(tile.texture.id(), band, uv(), tint);
+                    }
                 }
             }
         });
 
         // Free textures far from what is on screen.
-        if visible.0 != usize::MAX {
-            let keep = visible.0.saturating_sub(6)..=visible.1 + 6;
-            self.pages.retain(|p, _| keep.contains(&p.0));
+        if !keep.is_empty() {
+            self.pages.retain(|key, _| keep.contains(key));
         }
         if missing {
             ui.ctx().request_repaint();
