@@ -4,7 +4,7 @@ use folio_shared::{DocumentId, PageIndex};
 use serde::{Deserialize, Serialize};
 
 mod shelf;
-pub use shelf::{Collection, DocumentInfo, FolderFile, Section, Shelf, ShelfError, catalog, title_for};
+pub use shelf::{DocumentInfo, FolderFile, Section, Shelf, ShelfError, catalog, title_for};
 
 /// How many documents the recent list keeps.
 pub const MAX_RECENT: usize = 30;

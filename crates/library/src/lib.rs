@@ -8,8 +8,8 @@ mod domain;
 mod infrastructure;
 mod ui;
 
-pub use application::{LibraryError, LibraryService, OpenedDocument};
-pub use domain::RecentEntry;
+pub use application::{LibraryCommand, LibraryError, LibraryService, OpenedDocument};
+pub use domain::{DocumentInfo, RecentEntry, Section};
 pub use ui::{HomeAction, HomeView};
 
 use std::path::PathBuf;
@@ -19,7 +19,10 @@ pub fn build(data_dir: PathBuf) -> LibraryService {
     LibraryService::new(
         Box::new(infrastructure::FsDocumentSource),
         Box::new(infrastructure::JsonRecentStore::new(data_dir.join("recent.json"))),
+        Box::new(infrastructure::JsonShelfStore::new(data_dir.join("shelf.json"))),
+        Box::new(infrastructure::FsFolderScanner),
         Box::new(infrastructure::SystemClock),
+        infrastructure::default_folders(),
     )
 }
 

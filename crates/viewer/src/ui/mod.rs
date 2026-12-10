@@ -38,6 +38,10 @@ pub struct ReaderView {
     show_sidebar: bool,
     /// Thumbnails per row in the Pages sidebar: 1 or 2.
     thumb_columns: usize,
+    /// Page the sidebar last scrolled to; when the current page differs, it follows.
+    sidebar_synced: Option<PageIndex>,
+    /// Sidebar scroll offset and visible height from the last frame.
+    sidebar_view: (f32, f32),
     pending_scroll: Option<PageIndex>,
     /// Vertical scroll requested by Up/Down arrows, applied in `document`.
     arrow_scroll: f32,
@@ -55,6 +59,8 @@ impl ReaderView {
             page_input: String::new(),
             show_sidebar: true,
             thumb_columns: 1,
+            sidebar_synced: None,
+            sidebar_view: (0.0, 0.0),
             pending_scroll: Some(start),
             arrow_scroll: 0.0,
             last_reported: None,
@@ -224,6 +230,7 @@ impl ReaderView {
                 if response {
                     self.thumb_columns = columns;
                     self.thumbs.clear(); // re-render at the new thumbnail width
+                    self.sidebar_synced = None; // rows moved: bring the current page back into view
                 }
             })
             .response
@@ -243,7 +250,21 @@ impl ReaderView {
         let mut budget = 1usize;
         let mut clicked = None;
 
-        ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, rows, |ui, range| {
+        // Follow the current page (arrow keys, page box, scrolling) when it leaves the view.
+        let mut area = ScrollArea::vertical().auto_shrink(false);
+        if self.sidebar_synced != Some(current) {
+            self.sidebar_synced = Some(current);
+            let pitch = row_h + ui.spacing().item_spacing.y;
+            let top = (current.0 / columns) as f32 * pitch;
+            let (offset, height) = self.sidebar_view;
+            if top < offset {
+                area = area.vertical_scroll_offset(top);
+            } else if top + row_h > offset + height {
+                area = area.vertical_scroll_offset((top + row_h - height).max(0.0));
+            }
+        }
+
+        let output = area.show_rows(ui, row_h, rows, |ui, range| {
             for row in range {
                 ui.horizontal(|ui| {
                     // Center the row in the sidebar.
@@ -292,6 +313,7 @@ impl ReaderView {
                 });
             }
         });
+        self.sidebar_view = (output.state.clamped_offset().y, output.inner_rect.height());
 
         if self.thumbs.len() < count {
             ui.ctx().request_repaint();

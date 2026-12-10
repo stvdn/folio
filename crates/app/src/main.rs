@@ -5,7 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use egui::{Align, Color32, CornerRadius, Key, Layout, RichText, Sense, Stroke, Ui, Vec2};
-use folio_library::{HomeAction, HomeView, LibraryService};
+use folio_library::{HomeAction, HomeView, LibraryCommand, LibraryService, Section};
 use folio_shared::DocumentId;
 use folio_ui_kit::{self as kit, Theme, ThemeKind, font, radius, size};
 use folio_viewer::{ReaderEvent, ReaderView};
@@ -141,7 +141,7 @@ impl FolioApp {
     }
 
     fn home(&mut self, ui: &mut Ui, theme: &Theme) {
-        let recent_count = self.library.recent().len();
+        let mut action = None;
         egui::Panel::left("home_sidebar")
             .frame(
                 egui::Frame::new()
@@ -151,29 +151,39 @@ impl FolioApp {
             )
             .exact_size(size::SIDEBAR_WIDTH)
             .show(ui, |ui| {
-                let mut search = String::new();
-                ui.add_enabled(
-                    false,
-                    egui::TextEdit::singleline(&mut search)
-                        .hint_text("Search  (Ctrl+K)")
-                        .desired_width(f32::INFINITY),
-                )
-                .on_disabled_hover_text("Search is not implemented yet");
-                self.home.sidebar(ui, theme, recent_count);
+                action = self.home.sidebar(ui, theme, &self.library);
             });
 
-        let mut action = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme.shell_bg))
             .show(ui, |ui| {
-                action = self.home.show(ui, theme, self.library.recent(), folio_library::now());
+                let picked = self.home.show(ui, theme, &self.library, folio_library::now());
+                action = picked.or(action.take());
             });
 
         match action {
             Some(HomeAction::ShowOpenDialog) => self.show_open_dialog(),
             Some(HomeAction::Open(path)) => self.open(&path),
-            Some(HomeAction::Forget(id)) => self.library.forget(&id),
+            Some(HomeAction::PickFolder) => self.watch_folder(),
+            Some(HomeAction::Library(command)) => {
+                if let Err(e) = self.library.apply(command) {
+                    self.notify(e.to_string());
+                }
+            }
             None => {}
+        }
+    }
+
+    /// Native folder picker → library watches it → Home shows it.
+    fn watch_folder(&mut self) {
+        let Some(folder) = rfd::FileDialog::new().set_title("Watch a folder").pick_folder() else {
+            return;
+        };
+        if let Err(e) = self.library.apply(LibraryCommand::AddFolder(folder.clone())) {
+            return self.notify(e.to_string());
+        }
+        if let Some(index) = self.library.shelf().folders().iter().position(|f| *f == folder) {
+            self.home.select(Section::Folder(index));
         }
     }
 
