@@ -14,8 +14,13 @@ enforces the boundaries between them. See [Architecture](#architecture).
 - **Library:** "Continue reading", a grid or list of recent documents, starred documents,
   collections, and watched folders. Search them with Ctrl+K.
 - **Opening files:** from the file dialog (Ctrl+O), by drag and drop, or from the command line.
-- **Reader:** tabs, continuous scroll, page thumbnails, a page box, and a reading-progress pill.
-- **Navigation:** ←/→ and PgUp/PgDn turn pages, ↑/↓ scroll, Home/End jump to the first or last page.
+- **Reader:** tabs, page thumbnails, a page box, and a reading-progress pill.
+- **Page layouts:** Scroll (continuous), Single (one page at a time) or Two-page (side-by-side
+  spreads), from the Aa view options.
+- **Reading mode:** reflows a page's text into a column you can resize with the A / A buttons
+  or Ctrl + / −. It needs selectable text, so scanned pages have nothing to show.
+- **Navigation:** ←/→ and PgUp/PgDn turn pages (a whole spread in Two-page), ↑/↓ scroll,
+  Home/End jump to the first or last page.
 - **Zoom:** a zoom menu, Ctrl + / − / 0, and Ctrl+scroll.
 - **Themes:** Light, Sepia and Dark, built from one set of design tokens
   ([design spec](docs/design-spec.md)).
@@ -158,5 +163,5 @@ cargo test
   in its infrastructure layer.
 - **Background rendering:** render pages on a worker thread inside `viewer`, with no
   changes outside it.
-- Later: highlights and notes, document outline, reading mode, page layouts, print, a custom
+- Later: highlights and notes, document outline, print, a custom
   title bar, and the Inter/Literata fonts from the design spec.
