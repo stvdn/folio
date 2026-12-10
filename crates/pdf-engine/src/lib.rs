@@ -105,6 +105,34 @@ impl EngineDocument {
         })
     }
 
+    /// Renders rows `top_px..top_px + height_px` of a page scaled to `width_px` pixels wide.
+    /// Only the strip is allocated, so very tall pages never need a whole-page bitmap.
+    pub fn render_strip(
+        &self,
+        index: usize,
+        width_px: u32,
+        top_px: u32,
+        height_px: u32,
+    ) -> Result<RgbaImage, EngineError> {
+        let page = self.page(index)?;
+        let to_px = |v: u32| Pixels::try_from(v).map_err(|_| EngineError::Render(format!("{v} px is too large")));
+        let (width, top, height) = (to_px(width_px.max(1))?, to_px(top_px)?, to_px(height_px.max(1))?);
+        let mut bitmap = PdfBitmap::empty(width, height, PdfBitmapFormat::default())
+            .map_err(|e| EngineError::Render(e.to_string()))?;
+        let config = PdfRenderConfig::new()
+            .set_target_width(width)
+            .set_origin(0, -top)
+            .render_form_data(true)
+            .render_annotations(true);
+        page.render_into_bitmap_with_config(&mut bitmap, &config)
+            .map_err(|e| EngineError::Render(e.to_string()))?;
+        Ok(RgbaImage {
+            width: bitmap.width() as usize,
+            height: bitmap.height() as usize,
+            pixels: bitmap.as_rgba_bytes(),
+        })
+    }
+
     /// All text on a page, in reading order as PDFium sees it.
     pub fn page_text(&self, index: usize) -> Result<String, EngineError> {
         let page = self.page(index)?;
