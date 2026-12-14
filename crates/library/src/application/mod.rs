@@ -2,9 +2,11 @@
 //! Knows the domain, never the infrastructure.
 
 use crate::domain::{
-    DocumentInfo, FolderFile, RecentEntry, RecentList, Section, Shelf, ShelfError, catalog, title_for,
+    Collection, DocumentInfo, FolderFile, RecentEntry, RecentList, Section, Shelf, ShelfError, catalog, title_for,
 };
 use folio_shared::{DocumentBytes, DocumentId, PageIndex};
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,6 +26,9 @@ pub trait RecentStore {
 pub trait ShelfStore {
     /// `None` when nothing is saved yet, so the service starts with an empty shelf.
     fn load(&self) -> Option<Shelf>;
+    /// What is saved right now, or `None` if nothing is. Never moves or changes the file;
+    /// an error means the saved shelf can't be read, so it must not be overwritten.
+    fn reload(&self) -> Result<Option<Shelf>, LibraryError>;
     fn save(&self, shelf: &Shelf) -> Result<(), LibraryError>;
 }
 
@@ -79,6 +84,9 @@ pub struct LibraryService {
     shelf: Shelf,
     /// Scan results, one entry per `shelf.folders()`, newest file first.
     scans: Vec<Vec<FolderFile>>,
+    /// Every known document; built on demand and cleared whenever its sources change,
+    /// because Home asks for it on every frame.
+    catalog: OnceCell<Vec<DocumentInfo>>,
 }
 
 /// Result of opening a document: its bytes for other modules, and where to resume.
@@ -108,6 +116,7 @@ impl LibraryService {
             recent,
             shelf,
             scans: Vec::new(),
+            catalog: OnceCell::new(),
         };
         service.refresh_folders();
         service
@@ -126,16 +135,29 @@ impl LibraryService {
         self.scans.get(index).map_or(0, Vec::len)
     }
 
+    /// Number of known documents, wherever they come from.
+    pub fn document_count(&self) -> usize {
+        self.catalog().len()
+    }
+
+    fn catalog(&self) -> &[DocumentInfo] {
+        self.catalog.get_or_init(|| catalog(self.recent.entries(), &self.scans, &self.shelf))
+    }
+
     /// Query: the documents a sidebar section shows, filtered by a search query.
     /// Home and Highlights return the whole catalog (Home uses it for search).
     pub fn documents(&self, section: Section, query: &str) -> Vec<DocumentInfo> {
-        let all = catalog(self.recent.entries(), &self.scans, &self.shelf);
+        let all = self.catalog();
         let pick = |ids: Vec<DocumentId>| -> Vec<DocumentInfo> {
-            ids.iter().filter_map(|id| all.iter().find(|d| &d.id == id).cloned()).collect()
+            let by_id: HashMap<&DocumentId, &DocumentInfo> = all.iter().map(|d| (&d.id, d)).collect();
+            ids.iter().filter_map(|id| by_id.get(id).map(|d| (*d).clone())).collect()
         };
         let mut docs = match section {
-            Section::Home | Section::All | Section::Highlights => all.clone(),
-            Section::Starred => all.iter().filter(|d| self.shelf.is_starred(&d.id)).cloned().collect(),
+            Section::Home | Section::All | Section::Highlights => all.to_vec(),
+            Section::Starred => {
+                let starred: HashSet<&DocumentId> = self.shelf.starred().iter().collect();
+                all.iter().filter(|d| starred.contains(&d.id)).cloned().collect()
+            }
             Section::Collection(i) => match self.shelf.collections().get(i) {
                 Some(c) => pick(c.documents.clone()),
                 None => Vec::new(),
@@ -150,8 +172,11 @@ impl LibraryService {
     }
 
     /// Use case: everything the Home sidebar can change.
+    ///
+    /// Another Folio window may have saved since we loaded, so shelf changes are applied to
+    /// the saved shelf, not to our copy. Nothing changes here unless saving works.
     pub fn apply(&mut self, command: LibraryCommand) -> Result<(), LibraryError> {
-        match command {
+        let mut shelf = match command {
             LibraryCommand::Forget(id) => {
                 self.forget(&id);
                 return Ok(());
@@ -160,42 +185,66 @@ impl LibraryService {
                 self.refresh_folders();
                 return Ok(());
             }
+            _ => self.shelf_store.reload()?.unwrap_or_else(|| self.shelf.clone()),
+        };
+        // Indexes come from what this window shows; find the same collection in the saved shelf.
+        let find = |shelf: &Shelf, index: usize| -> Result<usize, ShelfError> {
+            let shown = self.shelf.collections().get(index).ok_or(ShelfError::NoSuchCollection)?;
+            let same = |c: &Collection| c.name == shown.name;
+            shelf.collections().iter().position(same).ok_or(ShelfError::NoSuchCollection)
+        };
+        match command {
+            LibraryCommand::Forget(_) | LibraryCommand::RefreshFolders => {} // handled above
             LibraryCommand::ToggleStar(id) => {
-                self.shelf.toggle_star(id);
+                // Do what the user saw ("Star" or "Unstar"), even if the other window did it first.
+                if shelf.is_starred(&id) == self.shelf.is_starred(&id) {
+                    shelf.toggle_star(id);
+                }
             }
             LibraryCommand::CreateCollection { name, with } => {
-                let index = self.shelf.create_collection(&name)?;
+                let index = shelf.create_collection(&name)?;
                 if let Some(id) = with {
-                    self.shelf.add_to_collection(index, id)?;
+                    shelf.add_to_collection(index, id)?;
                 }
             }
             LibraryCommand::RenameCollection { index, name } => {
-                self.shelf.rename_collection(index, &name)?;
+                let index = find(&shelf, index)?;
+                shelf.rename_collection(index, &name)?;
             }
             LibraryCommand::DeleteCollection(index) => {
-                self.shelf.delete_collection(index)?;
+                let index = find(&shelf, index)?;
+                shelf.delete_collection(index)?;
             }
             LibraryCommand::AddToCollection { index, id } => {
-                self.shelf.add_to_collection(index, id)?;
+                let index = find(&shelf, index)?;
+                shelf.add_to_collection(index, id)?;
             }
             LibraryCommand::RemoveFromCollection { index, id } => {
-                self.shelf.remove_from_collection(index, &id)?;
+                let index = find(&shelf, index)?;
+                shelf.remove_from_collection(index, &id)?;
             }
             LibraryCommand::AddFolder(folder) => {
-                if self.shelf.add_folder(folder) {
-                    self.refresh_folders();
-                }
+                shelf.add_folder(folder);
             }
             LibraryCommand::RemoveFolder(index) => {
-                if self.shelf.remove_folder(index).is_some() {
-                    self.scans.remove(index);
+                let shown = self.shelf.folders().get(index);
+                if let Some(index) = shelf.folders().iter().position(|f| Some(f) == shown) {
+                    shelf.remove_folder(index);
                 }
             }
         }
-        self.shelf_store.save(&self.shelf)
+        self.shelf_store.save(&shelf)?;
+        let folders_changed = shelf.folders() != self.shelf.folders();
+        self.shelf = shelf;
+        self.catalog.take();
+        if folders_changed {
+            self.refresh_folders();
+        }
+        Ok(())
     }
 
     fn refresh_folders(&mut self) {
+        self.catalog.take();
         self.scans = self
             .shelf
             .folders()
@@ -253,6 +302,7 @@ impl LibraryService {
     /// Another Folio window may have saved since we loaded: start each change from
     /// the saved list, so saving ours doesn't undo theirs. Keeps ours if it can't be read.
     fn reload_recent(&mut self) {
+        self.catalog.take(); // the caller is about to change the list
         if let Some(saved) = self.store.load() {
             self.recent = saved;
         }
@@ -268,7 +318,6 @@ impl LibraryService {
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::rc::Rc;
 
@@ -301,6 +350,9 @@ mod tests {
     impl ShelfStore for MemoryShelf {
         fn load(&self) -> Option<Shelf> {
             self.0.borrow().clone()
+        }
+        fn reload(&self) -> Result<Option<Shelf>, LibraryError> {
+            Ok(self.load())
         }
         fn save(&self, shelf: &Shelf) -> Result<(), LibraryError> {
             *self.0.borrow_mut() = Some(shelf.clone());
@@ -449,5 +501,58 @@ mod tests {
         library.apply(LibraryCommand::Forget(book)).unwrap();
         assert!(library.recent().is_empty());
         assert_eq!(library.documents(Section::Starred, "").len(), 1);
+    }
+
+    #[test]
+    fn two_windows_do_not_undo_each_others_shelf_changes() {
+        let store = MemoryShelf::default();
+        let window = || service_with(MemoryStore::default(), store.clone());
+        let create = |name: &str| LibraryCommand::CreateCollection { name: name.into(), with: None };
+        let names = |library: &LibraryService| -> Vec<String> {
+            library.shelf().collections().iter().map(|c| c.name.clone()).collect()
+        };
+        let id = DocumentId::from_path(Path::new("book.pdf"));
+
+        let mut first = window();
+        first.apply(create("A")).unwrap();
+        first.apply(create("B")).unwrap();
+        let mut second = window();
+        first.apply(create("Thesis")).unwrap();
+        first.apply(LibraryCommand::AddFolder("Downloads".into())).unwrap();
+        first.apply(LibraryCommand::DeleteCollection(0)).unwrap();
+
+        // The second window still shows A, B: its index 1 must mean B, not Thesis.
+        second.apply(LibraryCommand::AddToCollection { index: 1, id: id.clone() }).unwrap();
+        assert_eq!(names(&second), ["B", "Thesis"]);
+        assert_eq!(second.shelf().collections()[0].documents, [id.clone()]);
+        assert_eq!(second.folder_count(0), 1);
+
+        // Starring in both windows stars it, rather than toggling it back off.
+        first.apply(LibraryCommand::ToggleStar(id.clone())).unwrap();
+        second.apply(LibraryCommand::ToggleStar(id.clone())).unwrap();
+        assert!(window().shelf().is_starred(&id));
+
+        // Changing a collection the other window deleted is reported, not applied elsewhere.
+        second.apply(LibraryCommand::DeleteCollection(0)).unwrap();
+        let gone = first.apply(LibraryCommand::DeleteCollection(0));
+        assert!(matches!(gone, Err(LibraryError::Shelf(ShelfError::NoSuchCollection))));
+        assert_eq!(names(&window()), ["Thesis"]);
+    }
+
+    #[test]
+    fn the_catalog_follows_every_change() {
+        let mut library = service(MemoryStore::default());
+        assert_eq!(library.document_count(), 0);
+        let book = library.open(Path::new("book.pdf")).unwrap().document.id;
+        assert_eq!(library.document_count(), 1);
+        library.record_progress(&book, PageIndex(4), 10);
+        let docs = library.documents(Section::All, "");
+        assert_eq!(docs[0].recent.as_ref().unwrap().last_page, PageIndex(4));
+        library.apply(LibraryCommand::AddFolder("Downloads".into())).unwrap();
+        assert_eq!(library.document_count(), 2);
+        library.apply(LibraryCommand::RemoveFolder(0)).unwrap();
+        assert_eq!(library.document_count(), 1);
+        library.forget(&book);
+        assert_eq!(library.document_count(), 0);
     }
 }

@@ -75,8 +75,8 @@ impl HomeView {
 
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let shelf = library.shelf();
-            let all = library.documents(Section::All, "").len();
-            let starred = library.documents(Section::Starred, "").len();
+            let all = library.document_count();
+            let starred = shelf.starred().len();
             for (label, section, count) in [
                 ("Home", Section::Home, None),
                 ("All documents", Section::All, Some(all)),
@@ -525,6 +525,8 @@ fn doc_grid(ui: &mut Ui, theme: &Theme, docs: &[DocumentInfo], now: u64, ctx: Me
         for doc in docs {
             let response = ui
                 .vertical(|ui| {
+                    // Selectable labels would take the clicks meant for the whole document.
+                    ui.style_mut().interaction.selectable_labels = false;
                     ui.set_width(tile.x);
                     cover(ui, &doc.title, tile, library.shelf().is_starred(&doc.id));
                     ui.add(egui::Label::new(kit::text(theme, &doc.title, font::toolbar()).strong()).truncate());
@@ -557,6 +559,8 @@ fn doc_list(ui: &mut Ui, theme: &Theme, docs: &[DocumentInfo], now: u64, ctx: Me
             }
             let response = ui
                 .horizontal(|ui| {
+                    // Selectable labels would take the clicks meant for the whole document.
+                    ui.style_mut().interaction.selectable_labels = false;
                     cover(ui, &doc.title, Vec2::new(30.0, 40.0), library.shelf().is_starred(&doc.id));
                     ui.vertical(|ui| {
                         ui.label(kit::text(theme, &doc.title, font::body()).strong());
