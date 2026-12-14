@@ -1,6 +1,6 @@
 //! Application: the reading session use cases and the ports they need.
 
-use crate::domain::{PageLayout, Position, TextSize, Zoom, reflow};
+use crate::domain::{PageLayout, Position, Strip, TextSize, Zoom, page_height_px, reflow};
 use folio_shared::{DocumentBytes, DocumentId, PageIndex};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -17,7 +17,8 @@ pub trait PageSource {
     fn page_count(&self) -> usize;
     /// Page size in PDF points.
     fn page_size(&self, page: PageIndex) -> Result<(f32, f32), ViewerError>;
-    fn render(&self, page: PageIndex, width_px: u32) -> Result<Bitmap, ViewerError>;
+    /// Renders one strip of the page scaled to `width_px` pixels wide.
+    fn render(&self, page: PageIndex, width_px: u32, strip: Strip) -> Result<Bitmap, ViewerError>;
     /// The page's text, one PDF text line per line.
     fn page_text(&self, page: PageIndex) -> Result<String, ViewerError>;
 }
@@ -43,7 +44,7 @@ pub enum ViewerError {
 
 // ---- Use cases -------------------------------------------------------------
 
-/// Max rendered bitmaps kept in memory per session.
+/// Max rendered bitmaps (page strips) kept in memory per session.
 const CACHE_CAPACITY: usize = 24;
 /// Max reflowed pages kept in memory per session; the cache is cleared when full.
 const TEXT_CACHE_CAPACITY: usize = 64;
@@ -163,13 +164,18 @@ impl ReadingSession {
         self.layout.scale(self.zoom, viewport, self.reference_size())
     }
 
-    /// Use case: get a page bitmap at a pixel width, from cache if possible.
-    pub fn render(&mut self, page: PageIndex, width_px: u32) -> Result<Arc<Bitmap>, ViewerError> {
-        let key = (page, width_px);
+    /// Height in pixels of a page rendered `width_px` pixels wide.
+    pub fn page_height_px(&self, page: PageIndex, width_px: u32) -> u32 {
+        page_height_px(self.sizes.get(page.0).copied().unwrap_or((612.0, 792.0)), width_px)
+    }
+
+    /// Use case: get a strip of a page bitmap at a pixel width, from cache if possible.
+    pub fn render(&mut self, page: PageIndex, width_px: u32, strip: Strip) -> Result<Arc<Bitmap>, ViewerError> {
+        let key = (page, width_px, strip);
         if let Some(hit) = self.cache.get(&key) {
             return Ok(hit);
         }
-        let bitmap = Arc::new(self.source.render(page, width_px)?);
+        let bitmap = Arc::new(self.source.render(page, width_px, strip)?);
         self.cache.put(key, bitmap.clone());
         Ok(bitmap)
     }
@@ -187,27 +193,30 @@ impl ReadingSession {
         result
     }
 
-    pub fn is_cached(&self, page: PageIndex, width_px: u32) -> bool {
-        self.cache.map.contains_key(&(page, width_px))
+    pub fn is_cached(&self, page: PageIndex, width_px: u32, strip: Strip) -> bool {
+        self.cache.map.contains_key(&(page, width_px, strip))
     }
 }
 
-/// Small LRU cache of rendered pages.
+/// Rendered strips are keyed by page, pixel width and strip.
+type CacheKey = (PageIndex, u32, Strip);
+
+/// Small LRU cache of rendered page strips.
 #[derive(Default)]
 struct RenderCache {
-    map: HashMap<(PageIndex, u32), Arc<Bitmap>>,
-    order: VecDeque<(PageIndex, u32)>,
+    map: HashMap<CacheKey, Arc<Bitmap>>,
+    order: VecDeque<CacheKey>,
 }
 
 impl RenderCache {
-    fn get(&mut self, key: &(PageIndex, u32)) -> Option<Arc<Bitmap>> {
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<Bitmap>> {
         let hit = self.map.get(key)?.clone();
         self.order.retain(|k| k != key);
         self.order.push_back(*key);
         Some(hit)
     }
 
-    fn put(&mut self, key: (PageIndex, u32), bitmap: Arc<Bitmap>) {
+    fn put(&mut self, key: CacheKey, bitmap: Arc<Bitmap>) {
         self.map.insert(key, bitmap);
         self.order.retain(|k| k != &key);
         self.order.push_back(key);
@@ -238,12 +247,12 @@ mod tests {
         fn page_size(&self, _: PageIndex) -> Result<(f32, f32), ViewerError> {
             Ok((612.0, 792.0))
         }
-        fn render(&self, _: PageIndex, width_px: u32) -> Result<Bitmap, ViewerError> {
+        fn render(&self, _: PageIndex, width_px: u32, strip: Strip) -> Result<Bitmap, ViewerError> {
             self.renders.set(self.renders.get() + 1);
             Ok(Bitmap {
                 width: width_px as usize,
-                height: 1,
-                pixels: vec![0; width_px as usize * 4],
+                height: strip.height as usize,
+                pixels: vec![0; width_px as usize * strip.height as usize * 4],
             })
         }
         fn page_text(&self, page: PageIndex) -> Result<String, ViewerError> {
@@ -280,15 +289,30 @@ Body text of the page.", page.number()))
         assert_eq!(s.position().page_count(), 40);
     }
 
+    const STRIP: Strip = Strip { top: 0, height: 4 };
+
     #[test]
     fn repeated_renders_hit_the_cache() {
         let renders = Rc::new(Cell::new(0));
         let mut s = session(renders.clone(), 0);
-        s.render(PageIndex(3), 800).unwrap();
-        s.render(PageIndex(3), 800).unwrap();
+        s.render(PageIndex(3), 800, STRIP).unwrap();
+        s.render(PageIndex(3), 800, STRIP).unwrap();
         assert_eq!(renders.get(), 1);
-        s.render(PageIndex(3), 1000).unwrap();
+        s.render(PageIndex(3), 1000, STRIP).unwrap();
         assert_eq!(renders.get(), 2);
+    }
+
+    #[test]
+    fn strips_of_a_page_are_cached_separately() {
+        let renders = Rc::new(Cell::new(0));
+        let mut s = session(renders.clone(), 0);
+        let lower = Strip { top: 4, height: 4 };
+        s.render(PageIndex(3), 800, STRIP).unwrap();
+        let bitmap = s.render(PageIndex(3), 800, lower).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (800, 4));
+        s.render(PageIndex(3), 800, lower).unwrap();
+        assert_eq!(renders.get(), 2);
+        assert!(s.is_cached(PageIndex(3), 800, STRIP));
     }
 
     #[test]
@@ -296,10 +320,10 @@ Body text of the page.", page.number()))
         let renders = Rc::new(Cell::new(0));
         let mut s = session(renders.clone(), 0);
         for page in 0..=CACHE_CAPACITY {
-            s.render(PageIndex(page), 100).unwrap();
+            s.render(PageIndex(page), 100, STRIP).unwrap();
         }
-        assert!(!s.is_cached(PageIndex(0), 100));
-        assert!(s.is_cached(PageIndex(CACHE_CAPACITY), 100));
+        assert!(!s.is_cached(PageIndex(0), 100, STRIP));
+        assert!(s.is_cached(PageIndex(CACHE_CAPACITY), 100, STRIP));
     }
 
     #[test]

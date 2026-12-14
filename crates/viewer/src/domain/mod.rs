@@ -193,6 +193,39 @@ impl DocumentLayout {
     }
 }
 
+// ---- Tiles ---------------------------------------------------------------------
+
+/// A horizontal band of a rendered page, in pixels from the page's top edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Strip {
+    pub top: u32,
+    pub height: u32,
+}
+
+/// Height in pixels of a page (size in PDF points) rendered `width_px` pixels wide.
+pub fn page_height_px(size: (f32, f32), width_px: u32) -> u32 {
+    if size.0 <= 0.0 {
+        return 1;
+    }
+    // Same arithmetic as PDFium's renderer, so tiles end exactly where the page does.
+    (size.1 * (width_px as f32 / size.0)).round().max(1.0) as u32
+}
+
+/// The tiles of a page `height_px` tall, cut every `tile_px` rows, that overlap `rows`,
+/// as (tile index, strip). Tall pages must be tiled: one whole-page bitmap can exceed the
+/// GPU's texture size. Only the requested rows are visited, however tall the page is.
+pub fn tiles(height_px: u32, tile_px: u32, rows: Range<u32>) -> impl Iterator<Item = (usize, Strip)> {
+    let tile_px = tile_px.max(1);
+    let end = rows.end.min(height_px);
+    let start = rows.start.min(end);
+    let first = start / tile_px;
+    let last = if start < end { end.div_ceil(tile_px) } else { first };
+    (first..last).map(move |i| {
+        let top = i * tile_px;
+        (i as usize, Strip { top, height: tile_px.min(height_px - top) })
+    })
+}
+
 // ---- Reading mode (reflow) -----------------------------------------------------
 
 /// Text sizes for Reading mode, in UI points.
@@ -355,6 +388,38 @@ impl Position {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tall_pages_are_split_into_bounded_tiles() {
+        // A 698 x 26405 pt page at 1200 px wide is ~45k px tall: far past any GPU texture limit.
+        let height = page_height_px((698.0, 26405.0), 1200);
+        assert_eq!(height, 45395);
+        let strips: Vec<(usize, Strip)> = tiles(height, 2048, 0..height).collect();
+        assert_eq!(strips.len(), 23);
+        assert!(strips.iter().all(|(_, s)| s.height <= 2048 && s.height > 0));
+        assert_eq!(strips[0], (0, Strip { top: 0, height: 2048 }));
+        let (index, last) = *strips.last().unwrap();
+        assert_eq!(index, 22);
+        assert_eq!(last.top + last.height, height);
+    }
+
+    #[test]
+    fn only_tiles_overlapping_the_rows_are_visited() {
+        let rows: Vec<usize> = tiles(45395, 2048, 3000..5000).map(|(i, _)| i).collect();
+        assert_eq!(rows, [1, 2]);
+        assert_eq!(tiles(45395, 2048, 2048..4096).map(|(i, _)| i).collect::<Vec<_>>(), [1]);
+        // Rows past the page bottom, or an empty range, yield nothing.
+        assert_eq!(tiles(45395, 2048, 50_000..60_000).count(), 0);
+        assert_eq!(tiles(45395, 2048, 100..100).count(), 0);
+        // A page saturated at u32::MAX rows still only visits the requested tiles.
+        assert_eq!(tiles(u32::MAX, 2048, 0..4096).count(), 2);
+    }
+
+    #[test]
+    fn normal_pages_are_one_tile() {
+        let height = page_height_px((612.0, 792.0), 1200);
+        assert_eq!(tiles(height, 2048, 0..height).collect::<Vec<_>>(), [(0, Strip { top: 0, height })]);
+    }
 
     #[test]
     fn navigation_is_clamped() {
