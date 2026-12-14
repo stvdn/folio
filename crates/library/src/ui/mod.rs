@@ -94,7 +94,8 @@ impl HomeView {
                     if !in_progress.is_empty() {
                         ui.label(kit::text(theme, "Continue reading", font::section_title()).strong());
                         ui.add_space(12.0);
-                        ui.horizontal(|ui| {
+                        // Top-aligned: a card with a two-line title must not push the others down.
+                        ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = space::GRID_GAP;
                             for entry in in_progress {
                                 if continue_card(ui, theme, entry, now).clicked() {
