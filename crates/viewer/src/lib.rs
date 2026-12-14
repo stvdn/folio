@@ -1,4 +1,4 @@
-//! Viewer module: showing pages, navigation and zoom.
+//! Viewer module: showing pages, navigation, zoom, page layouts and Reading mode.
 //!
 //! Layers (private): domain → application → infrastructure, plus ui.
 //! Only what is re-exported below is visible to other crates.
@@ -9,7 +9,7 @@ mod infrastructure;
 mod ui;
 
 pub use application::{ReadingSession, ViewerError};
-pub use domain::Zoom;
+pub use domain::{PageLayout, TextSize, Zoom};
 pub use ui::{ReaderEvent, ReaderView};
 
 use folio_shared::{DocumentBytes, PageIndex};

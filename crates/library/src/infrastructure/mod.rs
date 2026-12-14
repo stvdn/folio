@@ -2,6 +2,7 @@
 
 use crate::application::{Clock, DocumentSource, FolderScanner, LibraryError, RecentStore, ShelfStore};
 use crate::domain::{FolderFile, RecentEntry, RecentList, Shelf};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,18 +29,105 @@ impl JsonRecentStore {
 }
 
 impl RecentStore for JsonRecentStore {
-    fn load(&self) -> RecentList {
+    fn load(&self) -> Option<RecentList> {
         std::fs::read(&self.file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Vec<RecentEntry>>(&bytes).ok())
             .map(RecentList::from_entries)
-            .unwrap_or_default()
     }
 
     fn save(&self, list: &RecentList) -> Result<(), LibraryError> {
-        let json = serde_json::to_vec_pretty(list.entries())
-            .map_err(|e| LibraryError::Save(e.to_string()))?;
-        write_atomically(&self.file, &json)
+        write_json(&self.file, list.entries())
+    }
+}
+
+/// Stores stars, collections and watched folders as JSON, e.g. `%APPDATA%\Folio\shelf.json`.
+pub struct JsonShelfStore {
+    file: PathBuf,
+    /// Set when an unreadable file couldn't be moved aside: saving would overwrite it.
+    blocked: Cell<bool>,
+}
+
+impl JsonShelfStore {
+    pub fn new(file: PathBuf) -> Self {
+        Self { file, blocked: Cell::new(false) }
+    }
+
+    /// `shelf.json.bak`, or `shelf.json.1.bak`, `.2.bak`, … so an older backup is never replaced.
+    fn free_backup_path(&self) -> Option<PathBuf> {
+        (0..1000)
+            .map(|n| match n {
+                0 => self.file.with_extension("json.bak"),
+                n => self.file.with_extension(format!("json.{n}.bak")),
+            })
+            .find(|path| !path.exists())
+    }
+}
+
+impl ShelfStore for JsonShelfStore {
+    /// `None` means "start with an empty shelf". If the file exists but can't be read or parsed,
+    /// it is moved to a free `shelf.json*.bak` first. If that fails, saving stays blocked, so the
+    /// user's data is never overwritten.
+    fn load(&self) -> Option<Shelf> {
+        let parsed = match std::fs::read(&self.file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => None,
+        };
+        if parsed.is_none() {
+            let moved = self
+                .free_backup_path()
+                .is_some_and(|backup| std::fs::rename(&self.file, backup).is_ok());
+            self.blocked.set(!moved);
+        }
+        parsed
+    }
+
+    fn save(&self, shelf: &Shelf) -> Result<(), LibraryError> {
+        if self.blocked.get() {
+            return Err(LibraryError::Save(format!(
+                "{} can't be read or moved aside, so it was left untouched",
+                self.file.display()
+            )));
+        }
+        write_json(&self.file, shelf)
+    }
+}
+
+/// Writes JSON to a temp file then renames it, so a crash never leaves half a file.
+fn write_json<T: serde::Serialize + ?Sized>(file: &Path, value: &T) -> Result<(), LibraryError> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| LibraryError::Save(e.to_string()))?;
+    }
+    let json = serde_json::to_vec_pretty(value).map_err(|e| LibraryError::Save(e.to_string()))?;
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| LibraryError::Save(e.to_string()))?;
+    std::fs::rename(&tmp, file).map_err(|e| LibraryError::Save(e.to_string()))
+}
+
+/// Lists `*.pdf` files directly inside a folder (not in subfolders). Links to files count.
+pub struct FsFolderScanner;
+
+impl FolderScanner for FsFolderScanner {
+    fn scan(&self, folder: &Path) -> Vec<FolderFile> {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")))
+            .filter_map(|path| {
+                // One stat per PDF, following links, for both the type check and the date.
+                let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                Some(FolderFile { path, modified })
+            })
+            .collect()
     }
 }
 
@@ -54,79 +142,98 @@ impl Clock for SystemClock {
     }
 }
 
-/// Stores stars, collections and watched folders as JSON, e.g. `%APPDATA%\Folio\shelf.json`.
-pub struct JsonShelfStore {
-    file: PathBuf,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl JsonShelfStore {
-    pub fn new(file: PathBuf) -> Self {
-        Self { file }
-    }
-}
+    /// A fresh, empty folder under the system temp dir, deleted on drop (even if a test fails).
+    struct TempFolder(PathBuf);
 
-impl ShelfStore for JsonShelfStore {
-    fn load(&self) -> Option<Shelf> {
-        let bytes = std::fs::read(&self.file).ok()?;
-        // A corrupt file still counts as "not first run": start empty, keep no defaults.
-        Some(serde_json::from_slice(&bytes).unwrap_or_default())
+    impl TempFolder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("folio-test-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
     }
 
-    fn save(&self, shelf: &Shelf) -> Result<(), LibraryError> {
-        let json = serde_json::to_vec_pretty(shelf).map_err(|e| LibraryError::Save(e.to_string()))?;
-        write_atomically(&self.file, &json)
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
-}
 
-/// Lists `*.pdf` files directly inside a folder (not recursive: Documents can be huge).
-pub struct FsFolderScanner;
+    #[test]
+    fn shelf_store_round_trips_and_is_empty_on_first_run() {
+        let dir = TempFolder::new("shelf");
+        let store = JsonShelfStore::new(dir.0.join("data").join("shelf.json"));
+        assert!(store.load().is_none());
 
-impl FolderScanner for FsFolderScanner {
-    fn scan(&self, folder: &Path) -> Vec<FolderFile> {
-        let Ok(entries) = std::fs::read_dir(folder) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
-            })
-            .filter_map(|e| {
-                let meta = e.metadata().ok()?;
-                meta.is_file().then(|| FolderFile {
-                    path: e.path(),
-                    modified: meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs()),
-                })
-            })
-            .collect()
+        let shelf = Shelf::with_folders(vec![PathBuf::from("Downloads")]);
+        store.save(&shelf).unwrap();
+        assert_eq!(store.load(), Some(shelf));
     }
-}
 
-/// The spec's default watched folders: the user's Downloads and Documents, if they exist.
-pub fn default_folders() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
-        return Vec::new();
-    };
-    let home = PathBuf::from(home);
-    ["Downloads", "Documents"]
-        .into_iter()
-        .map(|name| home.join(name))
-        .filter(|p| p.is_dir())
-        .collect()
-}
+    #[test]
+    fn corrupt_shelf_is_moved_aside_before_it_can_be_overwritten() {
+        let dir = TempFolder::new("corrupt");
+        let file = dir.0.join("shelf.json");
+        std::fs::write(&file, b"{ \"starred\": [], }").unwrap();
+        let store = JsonShelfStore::new(file.clone());
 
-/// Write to a temp file then rename, so a crash never leaves half a file.
-fn write_atomically(file: &Path, bytes: &[u8]) -> Result<(), LibraryError> {
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| LibraryError::Save(e.to_string()))?;
+        assert!(store.load().is_none());
+        assert!(!file.exists());
+        assert_eq!(std::fs::read(dir.0.join("shelf.json.bak")).unwrap(), b"{ \"starred\": [], }");
     }
-    let tmp = file.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| LibraryError::Save(e.to_string()))?;
-    std::fs::rename(&tmp, file).map_err(|e| LibraryError::Save(e.to_string()))
+
+    #[test]
+    fn a_second_corrupt_shelf_keeps_the_first_backup() {
+        let dir = TempFolder::new("corrupt-twice");
+        let file = dir.0.join("shelf.json");
+        let store = JsonShelfStore::new(file.clone());
+        std::fs::write(&file, b"first").unwrap();
+        assert!(store.load().is_none());
+        std::fs::write(&file, b"second").unwrap();
+        assert!(store.load().is_none());
+
+        assert_eq!(std::fs::read(dir.0.join("shelf.json.bak")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dir.0.join("shelf.json.1.bak")).unwrap(), b"second");
+    }
+
+    #[test]
+    fn saving_is_blocked_when_an_unreadable_shelf_cant_be_moved_aside() {
+        let dir = TempFolder::new("blocked");
+        // A folder named shelf.json can't be read as a file, and can't be renamed onto
+        // because every backup name is already taken by a file.
+        let file = dir.0.join("shelf.json");
+        std::fs::create_dir(&file).unwrap();
+        let store = JsonShelfStore::new(file.clone());
+        for n in 0..1000 {
+            let name = if n == 0 { "shelf.json.bak".to_string() } else { format!("shelf.json.{n}.bak") };
+            std::fs::write(dir.0.join(name), b"").unwrap();
+        }
+
+        assert!(store.load().is_none());
+        assert!(matches!(store.save(&Shelf::default()), Err(LibraryError::Save(_))));
+        assert!(file.is_dir());
+    }
+
+    #[test]
+    fn scanner_lists_only_pdf_files_at_the_top_level() {
+        let dir = TempFolder::new("scan");
+        std::fs::write(dir.0.join("a.pdf"), b"%PDF").unwrap();
+        std::fs::write(dir.0.join("B.PDF"), b"%PDF").unwrap();
+        std::fs::write(dir.0.join("notes.txt"), b"hi").unwrap();
+        std::fs::create_dir(dir.0.join("sub.pdf")).unwrap();
+
+        let mut names: Vec<String> = FsFolderScanner
+            .scan(&dir.0)
+            .into_iter()
+            .map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["B.PDF", "a.pdf"]);
+        assert!(FsFolderScanner.scan(&dir.0.join("missing")).is_empty());
+    }
 }

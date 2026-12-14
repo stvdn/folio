@@ -2,8 +2,8 @@
 //! reusable widgets. Module UIs depend on this crate, never on each other.
 
 use egui::{
-    Color32, CornerRadius, FontId, Frame, Margin, Response, RichText, Sense, Shadow, Stroke, Ui,
-    Vec2,
+    Color32, CornerRadius, FontId, Frame, Margin, Pos2, Response, RichText, Role, Sense, Shadow,
+    Stroke, Ui, Vec2, WidgetInfo,
 };
 
 // ---------------------------------------------------------------------------
@@ -217,9 +217,77 @@ pub mod font {
     }
 }
 
+/// Logo colors, copied from `crates/app/assets/folio-icon-small.svg` (the source of truth).
+/// Fixed across themes.
+pub mod brand {
+    use super::hex;
+    use egui::Color32;
+    pub const COVER: Color32 = hex(0xB4432F);
+    pub const SPINE: Color32 = hex(0x8A2F20);
+    pub const FOLD: Color32 = hex(0xF3B3A4);
+    pub const RIBBON: Color32 = hex(0xF2C14E);
+    pub const PAGE: Color32 = hex(0xFFFFFF);
+    pub const PAGE_EDGE: Color32 = hex(0x8E8C86);
+}
+
 // ---------------------------------------------------------------------------
 // Widgets
 // ---------------------------------------------------------------------------
+
+/// The Folio logo glyph, painted as vectors so it stays sharp at any scale.
+/// Geometry matches `crates/app/assets/folio-icon-small.svg` (a 100×100 viewBox).
+pub fn logo(ui: &mut Ui, size: f32) -> Response {
+    use egui::{Pos2, Shape, StrokeKind};
+    use std::f32::consts::FRAC_PI_2;
+
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let k = size / 100.0;
+    let p = |x: f32, y: f32| rect.min + Vec2::new(x, y) * k;
+    // Quarter arc from `from` to `to` (in units of 90°, screen y pointing down).
+    let arc = |points: &mut Vec<Pos2>, cx: f32, cy: f32, r: f32, from: f32, to: f32| {
+        const STEPS: usize = 6;
+        for i in 0..=STEPS {
+            let a = (from + (to - from) * i as f32 / STEPS as f32) * FRAC_PI_2;
+            points.push(p(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    };
+    let painter = ui.painter();
+
+    // Back page.
+    painter.rect(
+        egui::Rect::from_min_max(p(24.0, 17.0), p(86.0, 91.0)),
+        6.0 * k,
+        brand::PAGE,
+        Stroke::new(2.5 * k, brand::PAGE_EDGE),
+        StrokeKind::Middle,
+    );
+
+    // Cover, with the top-right corner folded.
+    let mut cover = vec![p(21.0, 9.0), p(62.0, 9.0), p(79.0, 26.0)];
+    arc(&mut cover, 73.0, 83.0, 6.0, 0.0, 1.0);
+    arc(&mut cover, 21.0, 83.0, 6.0, 1.0, 2.0);
+    arc(&mut cover, 21.0, 15.0, 6.0, 2.0, 3.0);
+    painter.add(Shape::convex_polygon(cover, brand::COVER, Stroke::NONE));
+
+    // Spine.
+    let mut spine = vec![p(21.0, 9.0), p(27.0, 9.0), p(27.0, 89.0)];
+    arc(&mut spine, 21.0, 83.0, 6.0, 1.0, 2.0);
+    arc(&mut spine, 21.0, 15.0, 6.0, 2.0, 3.0);
+    painter.add(Shape::convex_polygon(spine, brand::SPINE, Stroke::NONE));
+
+    // Folded corner.
+    let mut fold = vec![p(62.0, 9.0), p(79.0, 26.0)];
+    arc(&mut fold, 67.0, 21.0, 5.0, 1.0, 2.0);
+    painter.add(Shape::convex_polygon(fold, brand::FOLD, Stroke::NONE));
+
+    // Bookmark ribbon: concave, so drawn as two overlapping convex halves.
+    let left = vec![p(47.0, 82.0), p(53.5, 82.0), p(53.5, 92.0), p(47.0, 97.0)];
+    let right = vec![p(52.5, 82.0), p(59.0, 82.0), p(59.0, 97.0), p(53.0, 92.4)];
+    painter.add(Shape::convex_polygon(left, brand::RIBBON, Stroke::NONE));
+    painter.add(Shape::convex_polygon(right, brand::RIBBON, Stroke::NONE));
+
+    response
+}
 
 /// White rounded card with soft border (spec: cards 12–14px radius).
 pub fn card(theme: &Theme) -> Frame {
@@ -262,6 +330,27 @@ pub fn tool_button(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
     ui.add(button)
 }
 
+/// Toolbar button with a drawn "three lines" icon (the ☰ glyph is missing from the bundled fonts).
+pub fn sidebar_button(ui: &mut Ui, theme: &Theme) -> Response {
+    let target = Vec2::splat(size::TOOLBAR_TARGET);
+    let (rect, response) = ui.allocate_exact_size(target, Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(radius::BUTTON), theme.fill);
+    }
+    let stroke = Stroke::new(1.8, theme.ink);
+    let (half_width, gap) = (8.0, 5.0);
+    for i in -1..=1 {
+        let y = rect.center().y + i as f32 * gap;
+        painter.line_segment(
+            [Pos2::new(rect.center().x - half_width, y), Pos2::new(rect.center().x + half_width, y)],
+            stroke,
+        );
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), "Toggle sidebar"));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// iOS-style segmented control. Returns true when the selection changed.
 pub fn segmented<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -297,6 +386,25 @@ pub fn segmented<T: Copy + PartialEq>(
             });
         });
     changed
+}
+
+/// iOS-style on/off switch. Flips `on` when clicked; `label` names it for screen readers.
+pub fn switch(ui: &mut Ui, theme: &Theme, on: &mut bool, label: &str) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(40.0, 24.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, ui.is_enabled(), *on, label));
+
+    let t = ui.ctx().animate_bool_responsive(response.id, *on);
+    let knob_radius = rect.height() / 2.0 - 2.0;
+    let track = if *on { theme.accent } else { theme.fill };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius::PILL), track);
+    let x = egui::lerp(rect.left() + knob_radius + 2.0..=rect.right() - knob_radius - 2.0, t);
+    painter.circle_filled(Pos2::new(x, rect.center().y), knob_radius, Color32::WHITE);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 4px rounded progress bar (Continue reading cards).

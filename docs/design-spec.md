@@ -77,14 +77,14 @@ Selection menu background: `rgba(40,40,44,.94)`, white text.
 - Icons: 18–20px stroke icons, 1.8–2px stroke, rounded.
 
 ## 4. Window (Windows conventions)
-- Title bar 40px, `titlebar` color, app mark (18px rounded square in accent) + name on the left.
+- Title bar 40px, `titlebar` color, app mark (20px Folio logo glyph, `kit::logo`) + name on the left.
 - Minimize / Maximize / Close at the top right, 46×40px each.
 - Reader: open documents appear as **tabs** in the title bar (active tab uses shell bg with top corners 9px), plus a "+" new tab.
 
 ## 5. Screens and components
 
 ### Home / Library
-- Sidebar (≈250px): search field (Ctrl+K), Home (selected), All documents, Starred, Highlights & notes; Collections with counts; Watched folders (Downloads, Documents) + "Add folder…".
+- Sidebar (≈250px): search field (Ctrl+K), Home (selected), All documents, Starred, Highlights & notes; Collections with counts; Watched folders + "Add folder…". None are watched on first run; the mockup shows Downloads and Documents after the user added them.
 - "Set as default PDF app" banner (white card, accent pill button + "Not now").
 - Header: large title "Home" + "Open file · Ctrl+O" pill button.
 - Continue reading: 3 cards (cover, title, folder + page, progress bar 4px, meta line).

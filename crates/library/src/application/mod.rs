@@ -15,13 +15,14 @@ pub trait DocumentSource {
 }
 
 pub trait RecentStore {
-    fn load(&self) -> RecentList;
+    /// `None` when there is nothing readable yet (first run, or the file is busy or damaged).
+    fn load(&self) -> Option<RecentList>;
     fn save(&self, list: &RecentList) -> Result<(), LibraryError>;
 }
 
 /// Persists stars, collections and watched folders.
 pub trait ShelfStore {
-    /// `None` on first run, so the service can apply its defaults.
+    /// `None` when nothing is saved yet, so the service starts with an empty shelf.
     fn load(&self) -> Option<Shelf>;
     fn save(&self, shelf: &Shelf) -> Result<(), LibraryError>;
 }
@@ -88,19 +89,16 @@ pub struct OpenedDocument {
 }
 
 impl LibraryService {
-    /// `default_folders` are watched on first run (no saved shelf yet).
+    /// On first run (no saved shelf yet) nothing is watched: the user adds folders.
     pub fn new(
         source: Box<dyn DocumentSource>,
         store: Box<dyn RecentStore>,
         shelf_store: Box<dyn ShelfStore>,
         scanner: Box<dyn FolderScanner>,
         clock: Box<dyn Clock>,
-        default_folders: Vec<PathBuf>,
     ) -> Self {
-        let recent = store.load();
-        let shelf = shelf_store
-            .load()
-            .unwrap_or_else(|| Shelf::with_folders(default_folders));
+        let recent = store.load().unwrap_or_default();
+        let shelf = shelf_store.load().unwrap_or_default();
         let mut service = Self {
             source,
             store,
@@ -219,6 +217,7 @@ impl LibraryService {
 
         let id = DocumentId::from_path(path);
         let title = title_for(path);
+        self.reload_recent();
         let entry = self.recent.touch(id.clone(), title.clone(), self.clock.now());
         let resume_at = entry.last_page;
         self.persist();
@@ -235,6 +234,7 @@ impl LibraryService {
 
     /// Use case: remember where the reader is in a document.
     pub fn record_progress(&mut self, id: &DocumentId, page: PageIndex, page_count: usize) {
+        self.reload_recent();
         let before = self.recent.find(id).map(|e| (e.last_page, e.page_count));
         if before != Some((page, page_count)) {
             self.recent.update_progress(id, page, page_count);
@@ -244,8 +244,17 @@ impl LibraryService {
 
     /// Use case: forget a document (e.g. the file no longer exists).
     pub fn forget(&mut self, id: &DocumentId) {
+        self.reload_recent();
         if self.recent.remove(id).is_some() {
             self.persist();
+        }
+    }
+
+    /// Another Folio window may have saved since we loaded: start each change from
+    /// the saved list, so saving ours doesn't undo theirs. Keeps ours if it can't be read.
+    fn reload_recent(&mut self) {
+        if let Some(saved) = self.store.load() {
+            self.recent = saved;
         }
     }
 
@@ -278,8 +287,8 @@ mod tests {
     #[derive(Clone, Default)]
     struct MemoryStore(Rc<RefCell<RecentList>>);
     impl RecentStore for MemoryStore {
-        fn load(&self) -> RecentList {
-            self.0.borrow().clone()
+        fn load(&self) -> Option<RecentList> {
+            Some(self.0.borrow().clone())
         }
         fn save(&self, list: &RecentList) -> Result<(), LibraryError> {
             *self.0.borrow_mut() = list.clone();
@@ -328,7 +337,6 @@ mod tests {
             Box::new(shelf),
             Box::new(FakeScanner),
             Box::new(FixedClock(100)),
-            vec![PathBuf::from("Downloads")],
         )
     }
 
@@ -341,7 +349,33 @@ mod tests {
 
         assert_eq!(opened.title, "book");
         assert_eq!(opened.resume_at, PageIndex(0));
-        assert_eq!(store.load().entries().len(), 1);
+        assert_eq!(store.load().unwrap().entries().len(), 1);
+    }
+
+    #[test]
+    fn two_windows_do_not_undo_each_others_progress() {
+        let store = MemoryStore::default();
+        let mut first = service(store.clone());
+        let opened = first.open(Path::new("book.pdf")).unwrap();
+        let mut second = service(store.clone()); // a second window, started later
+
+        second.record_progress(&opened.document.id, PageIndex(40), 100);
+        // The first window still holds page 0 in memory; its next change must not reset page 40.
+        first.record_progress(&DocumentId::from_path(Path::new("other.pdf")), PageIndex(3), 10);
+
+        let mut restarted = service(store);
+        assert_eq!(restarted.open(Path::new("book.pdf")).unwrap().resume_at, PageIndex(40));
+    }
+
+    #[test]
+    fn opening_resumes_where_another_window_left_off() {
+        let store = MemoryStore::default();
+        let mut first = service(store.clone());
+        let id = first.open(Path::new("book.pdf")).unwrap().document.id;
+        let mut second = service(store);
+
+        first.record_progress(&id, PageIndex(12), 100);
+        assert_eq!(second.open(Path::new("book.pdf")).unwrap().resume_at, PageIndex(12));
     }
 
     #[test]
@@ -365,21 +399,22 @@ mod tests {
     }
 
     #[test]
-    fn default_folders_are_watched_only_on_first_run() {
+    fn first_run_watches_no_folders_and_added_folders_persist() {
         let shelf = MemoryShelf::default();
         let mut library = service_with(MemoryStore::default(), shelf.clone());
-        assert_eq!(library.shelf().folders(), [PathBuf::from("Downloads")]);
-        assert_eq!(library.folder_count(0), 1);
+        assert!(library.shelf().folders().is_empty());
 
-        library.apply(LibraryCommand::RemoveFolder(0)).unwrap();
+        library.apply(LibraryCommand::AddFolder(PathBuf::from("Downloads"))).unwrap();
+        assert_eq!(library.folder_count(0), 1);
         let restarted = service_with(MemoryStore::default(), shelf);
-        assert!(restarted.shelf().folders().is_empty());
+        assert_eq!(restarted.shelf().folders(), [PathBuf::from("Downloads")]);
     }
 
     #[test]
     fn sections_show_their_documents() {
         let mut library = service(MemoryStore::default());
         let book = library.open(Path::new("book.pdf")).unwrap().document.id;
+        library.apply(LibraryCommand::AddFolder(PathBuf::from("Downloads"))).unwrap();
 
         library.apply(LibraryCommand::ToggleStar(book.clone())).unwrap();
         library
