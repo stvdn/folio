@@ -77,7 +77,7 @@ Selection menu background: `rgba(40,40,44,.94)`, white text.
 - Icons: 18–20px stroke icons, 1.8–2px stroke, rounded.
 
 ## 4. Window (Windows conventions)
-- Title bar 40px, `titlebar` color, app mark (18px rounded square in accent) + name on the left.
+- Title bar 40px, `titlebar` color, app mark (20px Folio logo glyph, `kit::logo`) + name on the left.
 - Minimize / Maximize / Close at the top right, 46×40px each.
 - Reader: open documents appear as **tabs** in the title bar (active tab uses shell bg with top corners 9px), plus a "+" new tab.
 

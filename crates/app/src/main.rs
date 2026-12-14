@@ -13,12 +13,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Folio")
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([760.0, 480.0])
+        .with_drag_and_drop(true);
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Folio")
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([760.0, 480.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -111,8 +115,7 @@ impl FolioApp {
         let mut open_dialog = false;
         ui.horizontal_centered(|ui| {
             ui.add_space(4.0);
-            let (mark, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-            ui.painter().rect_filled(mark, CornerRadius::same(5), theme.accent);
+            kit::logo(ui, 20.0);
             ui.label(kit::text(theme, "Folio", font::toolbar()).strong());
             ui.add_space(12.0);
 
@@ -282,6 +285,12 @@ fn tab(ui: &mut Ui, theme: &Theme, title: &str, active: bool, closable: bool) ->
         .response
         .interact(Sense::click());
     (response.clicked() && !closed, closed)
+}
+
+/// Window and taskbar icon. The asset is compiled in, so decoding only fails if it is replaced
+/// with a broken file; then eframe's default icon is used rather than refusing to start.
+fn app_icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/folio-icon-256.png")).ok()
 }
 
 /// `%APPDATA%\Folio` on Windows, `./.folio` elsewhere.
