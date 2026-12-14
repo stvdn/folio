@@ -29,12 +29,11 @@ impl JsonRecentStore {
 }
 
 impl RecentStore for JsonRecentStore {
-    fn load(&self) -> RecentList {
+    fn load(&self) -> Option<RecentList> {
         std::fs::read(&self.file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Vec<RecentEntry>>(&bytes).ok())
             .map(RecentList::from_entries)
-            .unwrap_or_default()
     }
 
     fn save(&self, list: &RecentList) -> Result<(), LibraryError> {
