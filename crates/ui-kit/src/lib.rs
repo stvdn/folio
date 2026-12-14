@@ -330,6 +330,27 @@ pub fn tool_button(ui: &mut Ui, theme: &Theme, label: &str) -> Response {
     ui.add(button)
 }
 
+/// Toolbar button with a drawn "three lines" icon (the ☰ glyph is missing from the bundled fonts).
+pub fn sidebar_button(ui: &mut Ui, theme: &Theme) -> Response {
+    let target = Vec2::splat(size::TOOLBAR_TARGET);
+    let (rect, response) = ui.allocate_exact_size(target, Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(radius::BUTTON), theme.fill);
+    }
+    let stroke = Stroke::new(1.8, theme.ink);
+    let (half_width, gap) = (8.0, 5.0);
+    for i in -1..=1 {
+        let y = rect.center().y + i as f32 * gap;
+        painter.line_segment(
+            [Pos2::new(rect.center().x - half_width, y), Pos2::new(rect.center().x + half_width, y)],
+            stroke,
+        );
+    }
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), "Toggle sidebar"));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// iOS-style segmented control. Returns true when the selection changed.
 pub fn segmented<T: Copy + PartialEq>(
     ui: &mut Ui,

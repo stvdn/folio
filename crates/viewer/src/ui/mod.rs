@@ -149,7 +149,7 @@ impl ReaderView {
 
     fn toolbar(&mut self, ui: &mut Ui, theme: &Theme, events: &mut Vec<ReaderEvent>) {
         ui.horizontal_centered(|ui| {
-            if kit::tool_button(ui, theme, "☰").on_hover_text("Toggle sidebar").clicked() {
+            if kit::sidebar_button(ui, theme).on_hover_text("Toggle sidebar").clicked() {
                 self.show_sidebar = !self.show_sidebar;
             }
 
@@ -689,8 +689,8 @@ impl ReaderView {
             }
             (
                 i.zoom_delta(),
-                ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
-                ctrl && i.key_pressed(Key::Minus),
+                if ctrl { i.num_presses(Key::Plus) + i.num_presses(Key::Equals) } else { 0 },
+                if ctrl { i.num_presses(Key::Minus) } else { 0 },
                 ctrl && i.key_pressed(Key::Num0),
                 presses(Key::PageDown) + if arrows { presses(Key::ArrowRight) } else { 0 },
                 presses(Key::PageUp) + if arrows { presses(Key::ArrowLeft) } else { 0 },
@@ -704,8 +704,8 @@ impl ReaderView {
             // In Reading mode the zoom shortcuts change the text size instead. Ctrl+scroll
             // sends a small zoom every frame, so gather it and step once per notch.
             self.text_zoom *= zoom_delta;
-            let grow = zoom_in || self.text_zoom > TEXT_ZOOM_NOTCH;
-            let shrink = zoom_out || self.text_zoom < 1.0 / TEXT_ZOOM_NOTCH;
+            let grow = zoom_in > 0 || self.text_zoom > TEXT_ZOOM_NOTCH;
+            let shrink = zoom_out > 0 || self.text_zoom < 1.0 / TEXT_ZOOM_NOTCH;
             if grow || shrink {
                 self.text_zoom = 1.0;
             }
@@ -718,13 +718,19 @@ impl ReaderView {
                 self.session.set_text_size(TextSize::default());
             }
         } else {
-            let grow = zoom_in || zoom_delta > 1.05;
-            let shrink = zoom_out || zoom_delta < 0.95;
-            let percent = self.current_percent(ui);
-            if grow {
-                self.set_zoom(Zoom::zoom_in(percent));
-            } else if shrink {
-                self.set_zoom(Zoom::zoom_out(percent));
+            // Step once per key press (several can arrive in one frame), or once for Ctrl+scroll.
+            let steps_in = zoom_in.max(usize::from(zoom_delta > 1.05));
+            let steps_out = zoom_out.max(usize::from(zoom_delta < 0.95));
+            if steps_in != steps_out {
+                let mut percent = self.current_percent(ui);
+                let mut zoom = self.session.zoom();
+                for _ in 0..steps_in.abs_diff(steps_out) {
+                    zoom = if steps_in > steps_out { Zoom::zoom_in(percent) } else { Zoom::zoom_out(percent) };
+                    if let Zoom::Percent(p) = zoom {
+                        percent = f32::from(p);
+                    }
+                }
+                self.set_zoom(zoom);
             } else if reset {
                 self.set_zoom(Zoom::Percent(100));
             }

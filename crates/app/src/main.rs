@@ -44,6 +44,8 @@ struct FolioApp {
     active: Tab,
     toast: Option<(String, Instant)>,
     startup_files: Vec<PathBuf>,
+    /// Whether the startup window size has been checked against the monitor.
+    window_fitted: bool,
 }
 
 impl FolioApp {
@@ -57,6 +59,7 @@ impl FolioApp {
             active: Tab::Home,
             toast: None,
             startup_files,
+            window_fitted: false,
         }
     }
 
@@ -102,6 +105,20 @@ impl FolioApp {
             Tab::Reader(i) if i > index => Tab::Reader(i - 1),
             other => other,
         };
+    }
+
+    /// The default window (1280×820 points) is wider than many laptop screens at 125–150%
+    /// scaling, which cuts off the right edge. Maximize instead when it doesn't fit.
+    fn fit_window(&mut self, ctx: &egui::Context) {
+        if self.window_fitted {
+            return;
+        }
+        let (monitor, outer) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().outer_rect));
+        let (Some(monitor), Some(outer)) = (monitor, outer) else { return };
+        self.window_fitted = true;
+        if outer.width() > monitor.x || outer.height() > monitor.y {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
     }
 
     fn notify(&mut self, message: String) {
@@ -222,6 +239,7 @@ impl eframe::App for FolioApp {
             self.applied_theme = Some(self.theme_kind);
         }
 
+        self.fit_window(ui.ctx());
         for path in std::mem::take(&mut self.startup_files) {
             self.open(&path);
         }
