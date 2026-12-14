@@ -8,8 +8,8 @@ mod domain;
 mod infrastructure;
 mod ui;
 
-pub use application::{LibraryError, LibraryService, OpenedDocument};
-pub use domain::RecentEntry;
+pub use application::{LibraryCommand, LibraryError, LibraryService, OpenedDocument};
+pub use domain::{DocumentInfo, RecentEntry, Section};
 pub use ui::{HomeAction, HomeView};
 
 use std::path::PathBuf;

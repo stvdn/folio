@@ -83,6 +83,17 @@ impl ShelfStore for JsonShelfStore {
         parsed
     }
 
+    fn reload(&self) -> Result<Option<Shelf>, LibraryError> {
+        let unreadable = |reason: String| {
+            LibraryError::Save(format!("{} can't be read ({reason}), so it was left untouched", self.file.display()))
+        };
+        match std::fs::read(&self.file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| unreadable(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(unreadable(e.to_string())),
+        }
+    }
+
     fn save(&self, shelf: &Shelf) -> Result<(), LibraryError> {
         if self.blocked.get() {
             return Err(LibraryError::Save(format!(
@@ -185,6 +196,17 @@ mod tests {
         assert!(store.load().is_none());
         assert!(!file.exists());
         assert_eq!(std::fs::read(dir.0.join("shelf.json.bak")).unwrap(), b"{ \"starred\": [], }");
+    }
+
+    #[test]
+    fn reloading_a_corrupt_shelf_fails_without_moving_it() {
+        let dir = TempFolder::new("reload");
+        let file = dir.0.join("shelf.json");
+        let store = JsonShelfStore::new(file.clone());
+        assert!(matches!(store.reload(), Ok(None)));
+        std::fs::write(&file, b"half a fi").unwrap();
+        assert!(store.reload().is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"half a fi");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use super::RecentEntry;
 use folio_shared::DocumentId;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// What the Home sidebar has selected.
@@ -221,14 +222,18 @@ pub fn title_for(path: &Path) -> String {
 /// the shelf mentions (starred or collected but neither recent nor watched).
 pub fn catalog(recent: &[RecentEntry], folders: &[Vec<FolderFile>], shelf: &Shelf) -> Vec<DocumentInfo> {
     let mut docs: Vec<DocumentInfo> = recent.iter().map(DocumentInfo::from_recent).collect();
+    let mut index: HashMap<DocumentId, usize> = docs.iter().enumerate().map(|(i, d)| (d.id.clone(), i)).collect();
 
     let mut files: Vec<&FolderFile> = folders.iter().flatten().collect();
     files.sort_by(|a, b| b.modified.cmp(&a.modified));
     for file in files {
         let id = DocumentId::from_path(&file.path);
-        match docs.iter_mut().find(|d| d.id == id) {
-            Some(doc) => doc.modified = Some(file.modified),
-            None => docs.push(DocumentInfo::from_path(&file.path, Some(file.modified))),
+        match index.get(&id) {
+            Some(&i) => docs[i].modified = Some(file.modified),
+            None => {
+                index.insert(id, docs.len());
+                docs.push(DocumentInfo::from_path(&file.path, Some(file.modified)));
+            }
         }
     }
 
@@ -237,7 +242,8 @@ pub fn catalog(recent: &[RecentEntry], folders: &[Vec<FolderFile>], shelf: &Shel
         .iter()
         .chain(shelf.collections().iter().flat_map(|c| c.documents.iter()));
     for id in mentioned {
-        if !docs.iter().any(|d| &d.id == id) {
+        if !index.contains_key(id) {
+            index.insert(id.clone(), docs.len());
             docs.push(DocumentInfo::from_path(id.path(), None));
         }
     }
